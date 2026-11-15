@@ -1,0 +1,24 @@
+[package]
+name = "agy-launcher"
+version = "0.1.0"
+authors = ["NRO"]
+edition = "2024"
+description = "Antigravity CLI (agy) GUI Launcher for Windows 11"
+license = "MIT"
+
+[lib]
+name = "agy_launcher_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agy-launcher"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

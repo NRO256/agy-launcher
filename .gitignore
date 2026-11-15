@@ -1,0 +1,5 @@
+/target/
+*.ini
+*.cache
+*.tmp
+.agy_launcher_probe_*
