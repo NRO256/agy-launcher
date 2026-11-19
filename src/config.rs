@@ -1,6 +1,8 @@
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 use crate::gui::ffi::MoveFileExW;
+use crate::gui::helpers::to_wide;
 
 const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
 const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
@@ -12,6 +14,7 @@ pub struct AppConfig {
     pub last_model: String,
     pub last_effort: String,
     pub last_mode: String,
+    pub continue_session: bool,
     pub sandbox: bool,
 }
 
@@ -27,10 +30,6 @@ impl AppConfig {
         if self.workspaces.len() > MAX_WORKSPACE_HISTORY {
             self.workspaces.truncate(MAX_WORKSPACE_HISTORY);
         }
-    }
-
-    pub fn current_workspace(&self) -> &str {
-        self.workspaces.first().map(String::as_str).unwrap_or("")
     }
 }
 
@@ -118,25 +117,20 @@ fn unescape_ini_value(s: &str) -> String {
 }
 
 pub fn serialize_ini(cfg: &AppConfig) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(256);
     out.push_str("# agy-launcher configuration\n");
-    out.push_str(&format!(
-        "last_model={}\n",
-        escape_ini_value(&cfg.last_model)
-    ));
-    out.push_str(&format!(
-        "last_effort={}\n",
-        escape_ini_value(&cfg.last_effort)
-    ));
-    out.push_str(&format!("last_mode={}\n", escape_ini_value(&cfg.last_mode)));
-    out.push_str(&format!("sandbox={}\n", cfg.sandbox));
+    let _ = writeln!(out, "last_model={}", escape_ini_value(&cfg.last_model));
+    let _ = writeln!(out, "last_effort={}", escape_ini_value(&cfg.last_effort));
+    let _ = writeln!(out, "last_mode={}", escape_ini_value(&cfg.last_mode));
+    let _ = writeln!(out, "continue_session={}", cfg.continue_session);
+    let _ = writeln!(out, "sandbox={}", cfg.sandbox);
     for (idx, ws) in cfg
         .workspaces
         .iter()
         .take(MAX_WORKSPACE_HISTORY)
         .enumerate()
     {
-        out.push_str(&format!("workspace_{idx}={}\n", escape_ini_value(ws)));
+        let _ = writeln!(out, "workspace_{idx}={}", escape_ini_value(ws));
     }
     out
 }
@@ -159,6 +153,7 @@ pub fn deserialize_ini(content: &str) -> AppConfig {
             "last_model" => cfg.last_model = val,
             "last_effort" => cfg.last_effort = val,
             "last_mode" => cfg.last_mode = val,
+            "continue_session" => cfg.continue_session = val.trim().eq_ignore_ascii_case("true"),
             "sandbox" => cfg.sandbox = val.trim().eq_ignore_ascii_case("true"),
             _ => {
                 if let Some(num_str) = key.strip_prefix("workspace_")
@@ -208,8 +203,8 @@ pub fn atomic_write_file(target: &Path, content: &str) -> Result<(), String> {
     std::fs::write(&tmp_path, content.as_bytes())
         .map_err(|e| format!("一時ファイル書込失敗 ({}): {e}", tmp_path.display()))?;
 
-    let src_w = to_wide_null(tmp_path.as_os_str());
-    let dst_w = to_wide_null(target.as_os_str());
+    let src_w = to_wide(tmp_path.as_os_str());
+    let dst_w = to_wide(target.as_os_str());
     let ok = unsafe {
         MoveFileExW(
             src_w.as_ptr(),
@@ -223,13 +218,6 @@ pub fn atomic_write_file(target: &Path, content: &str) -> Result<(), String> {
         return Err(format!("ファイル置換失敗 ({}): {err}", target.display()));
     }
     Ok(())
-}
-
-fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    let mut v: Vec<u16> = s.encode_wide().collect();
-    v.push(0);
-    v
 }
 
 #[cfg(test)]
@@ -260,6 +248,7 @@ mod tests {
             last_model: "Gemini 4 Hydrogen".to_string(),
             last_effort: "XHigh".to_string(),
             last_mode: "accept-edits".to_string(),
+            continue_session: true,
             sandbox: true,
         };
         cfg.push_workspace("C:\\Antigravity");

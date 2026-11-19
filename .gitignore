@@ -3,3 +3,12 @@
 *.cache
 *.tmp
 .agy_launcher_probe_*
+.env
+.env.*
+config.json
+credentials.json
+*.exe
+*.pdb
+*.log
+*.bak
+

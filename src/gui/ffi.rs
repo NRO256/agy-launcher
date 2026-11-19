@@ -1,6 +1,5 @@
 #![allow(clippy::upper_case_acronyms)]
 #![allow(non_snake_case)]
-#![allow(dead_code)]
 
 use std::ptr::null_mut;
 
@@ -64,15 +63,12 @@ pub(crate) const WS_GROUP: DWORD = 0x0002_0000;
 pub(crate) const WS_VSCROLL: DWORD = 0x0020_0000;
 pub(crate) const WS_BORDER: DWORD = 0x0080_0000;
 
-pub(crate) const WS_EX_CLIENTEDGE: DWORD = 0x0000_0200;
-
 pub(crate) const CW_USEDEFAULT: i32 = 0x8000_0000_u32 as i32;
 pub(crate) const SW_SHOW: i32 = 5;
 pub(crate) const SW_RESTORE: i32 = 9;
 
 // Control styles
 pub(crate) const SS_LEFT: DWORD = 0x0000;
-pub(crate) const SS_NOPREFIX: DWORD = 0x0080;
 
 pub(crate) const BS_PUSHBUTTON: DWORD = 0x0000;
 pub(crate) const BS_DEFPUSHBUTTON: DWORD = 0x0001;
@@ -103,7 +99,6 @@ pub(crate) const CB_ERR: isize = -1;
 pub(crate) const CBN_SELCHANGE: u16 = 1;
 pub(crate) const CBN_EDITCHANGE: u16 = 5;
 pub(crate) const CBN_CLOSEUP: u16 = 8;
-pub(crate) const EN_CHANGE: u16 = 0x0300;
 pub(crate) const BN_CLICKED: u16 = 0;
 
 // Messages
@@ -117,6 +112,7 @@ pub(crate) const WM_SETFONT: UINT = 0x0030;
 pub(crate) const WM_KEYDOWN: UINT = 0x0100;
 pub(crate) const WM_COMMAND: UINT = 0x0111;
 pub(crate) const WM_DPICHANGED: UINT = 0x02E0;
+pub(crate) const WM_DROPFILES: UINT = 0x0233;
 pub(crate) const WM_APP: UINT = 0x8000;
 
 pub(crate) const VK_RETURN: usize = 0x0D;
@@ -127,7 +123,6 @@ pub(crate) const MB_OK: UINT = 0x0000_0000;
 pub(crate) const MB_YESNO: UINT = 0x0000_0004;
 pub(crate) const MB_ICONERROR: UINT = 0x0000_0010;
 pub(crate) const MB_ICONWARNING: UINT = 0x0000_0030;
-pub(crate) const MB_ICONINFORMATION: UINT = 0x0000_0040;
 pub(crate) const MB_DEFBUTTON2: UINT = 0x0000_0100;
 pub(crate) const IDYES: i32 = 6;
 
@@ -160,7 +155,7 @@ pub(crate) const CREATE_NEW_CONSOLE: DWORD = 0x0000_0010;
 pub(crate) const ERROR_ALREADY_EXISTS: DWORD = 183;
 pub(crate) const WAIT_OBJECT_0: DWORD = 0;
 pub(crate) const WAIT_ABANDONED: DWORD = 0x0000_0080;
-pub(crate) const INFINITE: DWORD = 0xFFFF_FFFF;
+pub(crate) const WAIT_TIMEOUT: DWORD = 0x0000_0102;
 pub(crate) const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
 pub(crate) const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: DWORD = 0x0000_2000;
 
@@ -320,12 +315,8 @@ pub(crate) struct IFileOpenDialog {
 #[repr(C)]
 pub(crate) struct IFileOpenDialogVtbl {
     // IUnknown
-    pub QueryInterface: unsafe extern "system" fn(
-        this: *mut std::ffi::c_void,
-        riid: *const GUID,
-        ppvObject: *mut *mut std::ffi::c_void,
-    ) -> i32,
-    pub AddRef: unsafe extern "system" fn(this: *mut std::ffi::c_void) -> u32,
+    pub QueryInterface: *const std::ffi::c_void,
+    pub AddRef: *const std::ffi::c_void,
     pub Release: unsafe extern "system" fn(this: *mut std::ffi::c_void) -> u32,
     // IModalWindow
     pub Show: unsafe extern "system" fn(this: *mut std::ffi::c_void, hwndOwner: HWND) -> i32,
@@ -338,8 +329,7 @@ pub(crate) struct IFileOpenDialogVtbl {
     pub SetOptions: unsafe extern "system" fn(this: *mut std::ffi::c_void, fos: DWORD) -> i32,
     pub GetOptions: unsafe extern "system" fn(this: *mut std::ffi::c_void, pfos: *mut DWORD) -> i32,
     pub SetDefaultFolder: *const std::ffi::c_void,
-    pub SetFolder:
-        unsafe extern "system" fn(this: *mut std::ffi::c_void, psi: *mut std::ffi::c_void) -> i32,
+    pub SetFolder: *const std::ffi::c_void,
     pub GetFolder: *const std::ffi::c_void,
     pub GetCurrentSelection: *const std::ffi::c_void,
     pub SetFileName: *const std::ffi::c_void,
@@ -365,12 +355,8 @@ pub(crate) struct IShellItem {
 
 #[repr(C)]
 pub(crate) struct IShellItemVtbl {
-    pub QueryInterface: unsafe extern "system" fn(
-        this: *mut std::ffi::c_void,
-        riid: *const GUID,
-        ppvObject: *mut *mut std::ffi::c_void,
-    ) -> i32,
-    pub AddRef: unsafe extern "system" fn(this: *mut std::ffi::c_void) -> u32,
+    pub QueryInterface: *const std::ffi::c_void,
+    pub AddRef: *const std::ffi::c_void,
     pub Release: unsafe extern "system" fn(this: *mut std::ffi::c_void) -> u32,
     pub BindToHandler: *const std::ffi::c_void,
     pub GetParent: *const std::ffi::c_void,
@@ -426,6 +412,7 @@ unsafe extern "system" {
         nHeight: i32,
         bRepaint: BOOL,
     ) -> BOOL;
+    pub(crate) fn GetClientRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
     pub(crate) fn SetFocus(hwnd: HWND) -> HWND;
     pub(crate) fn GetFocus() -> HWND;
     pub(crate) fn GetComboBoxInfo(hwndCombo: HWND, pcbi: *mut COMBOBOXINFO) -> BOOL;
@@ -452,7 +439,6 @@ unsafe extern "system" {
     pub(crate) fn CloseClipboard() -> BOOL;
     pub(crate) fn EmptyClipboard() -> BOOL;
     pub(crate) fn SetClipboardData(uFormat: UINT, hMem: HANDLE) -> HANDLE;
-    pub(crate) fn MessageBeep(uType: UINT) -> BOOL;
 }
 
 #[link(name = "kernel32")]
@@ -512,4 +498,11 @@ unsafe extern "system" {
         ppv: *mut *mut std::ffi::c_void,
     ) -> i32;
     pub(crate) fn CoTaskMemFree(pv: *mut std::ffi::c_void);
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    pub(crate) fn DragAcceptFiles(hWnd: HWND, fAccept: BOOL);
+    pub(crate) fn DragQueryFileW(hDrop: usize, iFile: UINT, lpszFile: *mut u16, cch: UINT) -> UINT;
+    pub(crate) fn DragFinish(hDrop: usize);
 }

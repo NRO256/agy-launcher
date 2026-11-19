@@ -7,33 +7,36 @@ use std::ptr::null_mut;
 
 use crate::app::AppState;
 use crate::catalog::load_catalog_from_cache;
+use crate::command::resolve_workspace_path_input;
 use crate::config::{load_config, resolve_data_paths};
 
 use controls::find_dropped_combo_for_focus;
 use ffi::*;
-use helpers::{scale_dpi, show_error_dialog, to_wide};
+use helpers::{HandleGuard, scale_dpi, show_error_dialog, to_wide};
 use wndproc::{APP_STATE, get_handles_snapshot, wnd_proc};
 
 const WINDOW_CLASS_NAME: &str = "AgyLauncherMainWindowClass";
 const WINDOW_TITLE: &str = "agy-launcher";
 
-struct MutexHandleGuard(HANDLE);
-
-impl Drop for MutexHandleGuard {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
+fn close_dropped_combo_if_focused() -> bool {
+    let Some(handles) = get_handles_snapshot() else {
+        return false;
+    };
+    let focus = unsafe { GetFocus() };
+    let Some(combo) = find_dropped_combo_for_focus(&handles, focus) else {
+        return false;
+    };
+    unsafe {
+        SendMessageW(combo, CB_SHOWDROPDOWN, 0, 0);
     }
+    true
 }
 
 pub fn run_gui() -> Result<(), String> {
     // 多重起動防止と既存ウィンドウの前面化
     let mutex_name = to_wide("Local\\AgyLauncherGuiMutex");
     let h_mutex = unsafe { CreateMutexW(null_mut(), 0, mutex_name.as_ptr()) };
-    let _mutex_guard = MutexHandleGuard(h_mutex);
+    let _mutex_guard = HandleGuard(h_mutex);
     if h_mutex != 0 && unsafe { GetLastError() == ERROR_ALREADY_EXISTS } {
         let cls = to_wide(WINDOW_CLASS_NAME);
         let title = to_wide(WINDOW_TITLE);
@@ -59,7 +62,14 @@ pub fn run_gui() -> Result<(), String> {
     }
 
     let data_paths = resolve_data_paths();
-    let config = load_config(&data_paths.config_path);
+    let mut config = load_config(&data_paths.config_path);
+    if let Some(initial_ws) = std::env::args()
+        .skip(1)
+        .find(|a| !a.starts_with('-'))
+        .and_then(|a| resolve_workspace_path_input(&a))
+    {
+        config.push_workspace(&initial_ws);
+    }
     let catalog = load_catalog_from_cache(&data_paths.cache_path);
 
     APP_STATE.with(|cell| {
@@ -88,7 +98,7 @@ pub fn run_gui() -> Result<(), String> {
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     let sys_dpi = unsafe { GetDpiForSystem() };
     let client_w = scale_dpi(620, sys_dpi);
-    let client_h = scale_dpi(480, sys_dpi);
+    let client_h = scale_dpi(575, sys_dpi);
     let mut win_rect = RECT {
         left: 0,
         top: 0,
@@ -138,35 +148,17 @@ pub fn run_gui() -> Result<(), String> {
             break;
         }
 
-        // コンボボックスのドロップダウン展開中の Enter は確定・閉鎖のみ行い誤起動を防ぐ
-        if msg.message == WM_KEYDOWN
-            && msg.wParam == VK_RETURN
-            && let Some(handles) = get_handles_snapshot()
-        {
-            let focus = unsafe { GetFocus() };
-            if let Some(combo) = find_dropped_combo_for_focus(&handles, focus) {
+        // コンボボックスのドロップダウン展開中の Enter / Esc は閉鎖のみ行い誤起動・誤終了を防ぐ
+        if msg.message == WM_KEYDOWN && matches!(msg.wParam, VK_RETURN | VK_ESCAPE) {
+            if close_dropped_combo_if_focused() {
+                continue;
+            }
+            if msg.wParam == VK_ESCAPE {
                 unsafe {
-                    SendMessageW(combo, CB_SHOWDROPDOWN, 0, 0);
+                    PostMessageW(hwnd_main, WM_CLOSE, 0, 0);
                 }
                 continue;
             }
-        }
-
-        // Esc キーでウィンドウを閉じる（ドロップダウン展開時は閉鎖に譲る）
-        if msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE {
-            if let Some(handles) = get_handles_snapshot() {
-                let focus = unsafe { GetFocus() };
-                if let Some(combo) = find_dropped_combo_for_focus(&handles, focus) {
-                    unsafe {
-                        SendMessageW(combo, CB_SHOWDROPDOWN, 0, 0);
-                    }
-                    continue;
-                }
-            }
-            unsafe {
-                PostMessageW(hwnd_main, WM_CLOSE, 0, 0);
-            }
-            continue;
         }
 
         if unsafe { IsDialogMessageW(hwnd_main, &raw mut msg) } == 0 {

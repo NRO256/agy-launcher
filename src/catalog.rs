@@ -1,4 +1,7 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::fmt::Write;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +57,10 @@ const KNOWN_EFFORT_ORDER: &[&str] = &["none", "minimal", "low", "medium", "high"
 const DEFAULT_HELP_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const DEFAULT_HELP_MODES: &[&str] = &["accept-edits", "auto", "plan"];
 
+fn strings_from_slice(slice: &[&str]) -> Vec<String> {
+    slice.iter().map(|s| (*s).to_string()).collect()
+}
+
 impl Catalog {
     pub fn fallback() -> Self {
         let fallback_entries = [
@@ -74,6 +81,7 @@ impl Catalog {
             ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
             ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
             ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
+            ("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"),
         ];
         let raw: Vec<RawModelEntry> = fallback_entries
             .iter()
@@ -84,14 +92,8 @@ impl Catalog {
             .collect();
         build_catalog(
             &raw,
-            DEFAULT_HELP_EFFORTS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            DEFAULT_HELP_MODES
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
+            strings_from_slice(DEFAULT_HELP_EFFORTS),
+            strings_from_slice(DEFAULT_HELP_MODES),
             0,
             CatalogSource::Fallback,
         )
@@ -106,6 +108,13 @@ impl Catalog {
 }
 
 pub fn strip_ansi_and_cr(input: &str) -> String {
+    strip_ansi_and_cr_cow(input).into_owned()
+}
+
+fn strip_ansi_and_cr_cow(input: &str) -> Cow<'_, str> {
+    if !input.contains(['\x1b', '\r']) {
+        return Cow::Borrowed(input);
+    }
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
@@ -122,7 +131,7 @@ pub fn strip_ansi_and_cr(input: &str) -> String {
             out.push(c);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 pub fn is_valid_token_value(value: &str) -> bool {
@@ -132,7 +141,7 @@ pub fn is_valid_token_value(value: &str) -> bool {
 }
 
 pub fn parse_models_tsv(raw_output: &str) -> Vec<RawModelEntry> {
-    let cleaned = strip_ansi_and_cr(raw_output);
+    let cleaned = strip_ansi_and_cr_cow(raw_output);
     let mut entries = Vec::new();
     for line in cleaned.lines() {
         let trimmed = line.trim();
@@ -155,45 +164,37 @@ pub fn parse_models_tsv(raw_output: &str) -> Vec<RawModelEntry> {
     entries
 }
 
+fn collect_unique_choices(line: &str, out: &mut Vec<String>) {
+    let Some(inner) = extract_last_parens(line) else {
+        return;
+    };
+    for item in inner.split(['|', ',']) {
+        let token = item.trim();
+        if is_valid_token_value(token) && !out.iter().any(|existing| existing == token) {
+            out.push(token.to_string());
+        }
+    }
+}
+
 pub fn parse_help_choices(help_output: &str) -> (Vec<String>, Vec<String>) {
-    let cleaned = strip_ansi_and_cr(help_output);
+    let cleaned = strip_ansi_and_cr_cow(help_output);
     let mut efforts = Vec::new();
     let mut modes = Vec::new();
 
     for line in cleaned.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("--effort") {
-            if let Some(inner) = extract_last_parens(trimmed) {
-                for item in inner.split(['|', ',']) {
-                    let token = item.trim();
-                    if is_valid_token_value(token) && !efforts.iter().any(|e| e == token) {
-                        efforts.push(token.to_string());
-                    }
-                }
-            }
-        } else if trimmed.starts_with("--mode")
-            && let Some(inner) = extract_last_parens(trimmed)
-        {
-            for item in inner.split(['|', ',']) {
-                let token = item.trim();
-                if is_valid_token_value(token) && !modes.iter().any(|m| m == token) {
-                    modes.push(token.to_string());
-                }
-            }
+            collect_unique_choices(trimmed, &mut efforts);
+        } else if trimmed.starts_with("--mode") {
+            collect_unique_choices(trimmed, &mut modes);
         }
     }
 
     if efforts.is_empty() {
-        efforts = DEFAULT_HELP_EFFORTS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
+        efforts = strings_from_slice(DEFAULT_HELP_EFFORTS);
     }
     if modes.is_empty() {
-        modes = DEFAULT_HELP_MODES
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
+        modes = strings_from_slice(DEFAULT_HELP_MODES);
     }
     (efforts, modes)
 }
@@ -204,25 +205,23 @@ fn extract_last_parens(s: &str) -> Option<&str> {
     Some(&s[open + 1..close])
 }
 
-fn normalize_token(s: &str) -> String {
+fn normalized_chars(s: &str) -> impl Iterator<Item = char> + '_ {
     s.chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
-        .collect()
+}
+
+fn normalize_token(s: &str) -> String {
+    normalized_chars(s).collect()
 }
 
 /// 表示名末尾の `[Preview]` 等を残しつつ直前の `(<Effort>)` 候補を抽出する。
 fn split_display_candidate(display: &str) -> Option<(String, String)> {
     let mut work = display.trim();
-    let mut suffix_tags = String::new();
+    let mut suffix_tags: Vec<&str> = Vec::new();
     while work.ends_with(']') {
         if let Some(open_sq) = work.rfind('[') {
-            let tag = work[open_sq..].trim();
-            if suffix_tags.is_empty() {
-                suffix_tags = tag.to_string();
-            } else {
-                suffix_tags = format!("{tag} {suffix_tags}");
-            }
+            suffix_tags.push(work[open_sq..].trim());
             work = work[..open_sq].trim_end();
         } else {
             break;
@@ -243,28 +242,29 @@ fn split_display_candidate(display: &str) -> Option<(String, String)> {
     let base_name = if suffix_tags.is_empty() {
         base_prefix.to_string()
     } else {
-        format!("{base_prefix} {suffix_tags}")
+        let extra_len: usize = suffix_tags.iter().map(|t| t.len() + 1).sum();
+        let mut out = String::with_capacity(base_prefix.len() + extra_len);
+        out.push_str(base_prefix);
+        for tag in suffix_tags.iter().rev() {
+            out.push(' ');
+            out.push_str(tag);
+        }
+        out
     };
     Some((base_name, effort_label.to_string()))
+}
+
+fn slice_matches_normalized(slice: &str, norm_target: &str) -> bool {
+    normalized_chars(slice).eq(norm_target.chars())
 }
 
 fn id_matches_bracket_token(id: &str, norm_bracket: &str) -> bool {
     if norm_bracket.is_empty() {
         return false;
     }
-    let parts: Vec<&str> = id.split('-').collect();
-    let max_take = parts.len().min(3);
-    for take in 1..=max_take {
-        let start = parts.len() - take;
-        if start == 0 {
-            continue;
-        }
-        let tail = parts[start..].join("");
-        if normalize_token(&tail) == norm_bracket {
-            return true;
-        }
-    }
-    false
+    id.rmatch_indices('-')
+        .take(3)
+        .any(|(dash_idx, _)| slice_matches_normalized(&id[dash_idx + 1..], norm_bracket))
 }
 
 fn effort_sort_rank(norm_label: &str) -> usize {
@@ -272,6 +272,23 @@ fn effort_sort_rank(norm_label: &str) -> usize {
         .iter()
         .position(|k| *k == norm_label)
         .unwrap_or(KNOWN_EFFORT_ORDER.len())
+}
+
+fn build_non_integrated_efforts(help_efforts: &[String]) -> Vec<EffortOption> {
+    let mut efforts = Vec::with_capacity(help_efforts.len() + 1);
+    efforts.push(EffortOption {
+        label: "既定（指定なし）".to_string(),
+        variant_model_id: None,
+        effort_flag: None,
+    });
+    for he in help_efforts {
+        efforts.push(EffortOption {
+            label: format_effort_label(he),
+            variant_model_id: None,
+            effort_flag: Some(he.clone()),
+        });
+    }
+    efforts
 }
 
 pub fn build_catalog(
@@ -313,77 +330,54 @@ pub fn build_catalog(
         candidates.push(Candidate { entry, parsed });
     }
 
-    let mut group_order: Vec<String> = Vec::new();
-    let mut groups_map: HashMap<String, ModelGroup> = HashMap::new();
+    let mut models: Vec<ModelGroup> = Vec::new();
+    let mut group_indices: HashMap<String, usize> = HashMap::new();
 
     for cand in candidates {
-        let split_as_variant = if let Some((ref base_name, _, ref norm)) = cand.parsed {
-            let count = base_counts.get(base_name).copied().unwrap_or(0);
-            count >= 2 || known_effort_norms.contains(norm)
-        } else {
-            false
-        };
+        let split_as_variant = cand.parsed.as_ref().is_some_and(|(base_name, _, norm)| {
+            base_counts.get(base_name).copied().unwrap_or(0) >= 2
+                || known_effort_norms.contains(norm)
+        });
 
         if split_as_variant && let Some((base_name, label, _)) = cand.parsed {
-            if !groups_map.contains_key(&base_name) {
-                group_order.push(base_name.clone());
-                groups_map.insert(
-                    base_name.clone(),
-                    ModelGroup {
-                        base_name: base_name.clone(),
+            let grp_idx = match group_indices.entry(base_name) {
+                Entry::Occupied(o) => *o.get(),
+                Entry::Vacant(v) => {
+                    let idx = models.len();
+                    models.push(ModelGroup {
+                        base_name: v.key().clone(),
                         base_id: cand.entry.id.clone(),
                         is_integrated_effort: true,
                         efforts: Vec::new(),
-                    },
-                );
-            }
-            if let Some(grp) = groups_map.get_mut(&base_name)
-                && !grp.efforts.iter().any(|e| e.label == label)
-            {
+                    });
+                    v.insert(idx);
+                    idx
+                }
+            };
+            let grp = &mut models[grp_idx];
+            if !grp.efforts.iter().any(|e| e.label == label) {
                 grp.efforts.push(EffortOption {
                     label,
                     variant_model_id: Some(cand.entry.id.clone()),
                     effort_flag: None,
                 });
             }
-        } else {
-            let key = cand.entry.display_name.clone();
-            if !groups_map.contains_key(&key) {
-                let mut efforts = Vec::with_capacity(help_efforts.len() + 1);
-                efforts.push(EffortOption {
-                    label: "既定（指定なし）".to_string(),
-                    variant_model_id: None,
-                    effort_flag: None,
-                });
-                for he in &help_efforts {
-                    efforts.push(EffortOption {
-                        label: format_effort_label(he),
-                        variant_model_id: None,
-                        effort_flag: Some(he.clone()),
-                    });
-                }
-                group_order.push(key.clone());
-                groups_map.insert(
-                    key.clone(),
-                    ModelGroup {
-                        base_name: cand.entry.display_name.clone(),
-                        base_id: cand.entry.id.clone(),
-                        is_integrated_effort: false,
-                        efforts,
-                    },
-                );
-            }
+        } else if let Entry::Vacant(v) = group_indices.entry(cand.entry.display_name.clone()) {
+            let idx = models.len();
+            models.push(ModelGroup {
+                base_name: cand.entry.display_name.clone(),
+                base_id: cand.entry.id.clone(),
+                is_integrated_effort: false,
+                efforts: build_non_integrated_efforts(&help_efforts),
+            });
+            v.insert(idx);
         }
     }
 
-    let mut models = Vec::with_capacity(group_order.len());
-    for name in group_order {
-        if let Some(mut grp) = groups_map.remove(&name) {
-            if grp.is_integrated_effort {
-                grp.efforts
-                    .sort_by_key(|e| effort_sort_rank(&normalize_token(&e.label)));
-            }
-            models.push(grp);
+    for grp in &mut models {
+        if grp.is_integrated_effort {
+            grp.efforts
+                .sort_by_key(|e| effort_sort_rank(&normalize_token(&e.label)));
         }
     }
 
@@ -456,10 +450,10 @@ pub fn serialize_cache(
     help_modes: &[String],
     updated_at_unix: u64,
 ) -> String {
-    let mut out = String::new();
-    out.push_str(&format!("updated_at={updated_at_unix}\n"));
-    out.push_str(&format!("efforts={}\n", help_efforts.join(",")));
-    out.push_str(&format!("modes={}\n", help_modes.join(",")));
+    let mut out = String::with_capacity(128 + entries.len() * 64);
+    let _ = writeln!(out, "updated_at={updated_at_unix}");
+    let _ = writeln!(out, "efforts={}", help_efforts.join(","));
+    let _ = writeln!(out, "modes={}", help_modes.join(","));
     for e in entries {
         out.push_str("model\t");
         out.push_str(&escape_cache_field(&e.id));
@@ -510,16 +504,10 @@ pub fn deserialize_cache(content: &str) -> Option<Catalog> {
     }
 
     if help_efforts.is_empty() {
-        help_efforts = DEFAULT_HELP_EFFORTS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
+        help_efforts = strings_from_slice(DEFAULT_HELP_EFFORTS);
     }
     if help_modes.is_empty() {
-        help_modes = DEFAULT_HELP_MODES
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
+        help_modes = strings_from_slice(DEFAULT_HELP_MODES);
     }
 
     Some(build_catalog(
@@ -660,5 +648,25 @@ mod tests {
         assert_eq!(loaded.source, CatalogSource::Cache);
         assert_eq!(loaded.models.len(), 2);
         assert_eq!(loaded.models[1].base_name, "Special\tModel");
+    }
+
+    #[test]
+    fn test_strip_ansi_zero_copy_and_id_bracket_boundaries() {
+        assert!(matches!(
+            strip_ansi_and_cr_cow("plain-text\nline2"),
+            Cow::Borrowed("plain-text\nline2")
+        ));
+        assert!(matches!(
+            strip_ansi_and_cr_cow("line1\r\n\x1b[31mred\x1b[0m"),
+            Cow::Owned(ref s) if s == "line1\nred"
+        ));
+
+        assert!(id_matches_bracket_token("model-pro", "pro"));
+        assert!(id_matches_bracket_token("-pro", "pro"));
+        assert!(id_matches_bracket_token("a--b", "b"));
+        assert!(id_matches_bracket_token("g-4-extra-high", "extrahigh"));
+        assert!(!id_matches_bracket_token("pro", "pro"));
+        assert!(!id_matches_bracket_token("a-b-c-d", "abcd"));
+        assert!(!id_matches_bracket_token("model-pro", ""));
     }
 }

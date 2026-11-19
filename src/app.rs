@@ -1,8 +1,16 @@
-use crate::catalog::{Catalog, CatalogSource, EffortOption, ModelGroup};
+use crate::catalog::{Catalog, EffortOption, ModelGroup};
 use crate::command::{LaunchSpec, build_preview_command, validate_workspace_str};
 use crate::config::{AppConfig, DataPaths, atomic_write_file};
 use crate::gui::controls::ControlHandles;
 use crate::gui::ffi::HFONT;
+use crate::quota::{QuotaReport, format_quota_for_model};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuotaState {
+    Loading,
+    Loaded(QuotaReport),
+    Failed,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModeItem {
@@ -19,11 +27,13 @@ pub struct AppState {
     pub selected_effort_idx: usize,
     pub modes: Vec<ModeItem>,
     pub selected_mode_idx: usize,
+    pub continue_session: bool,
     pub sandbox: bool,
     pub dangerously_skip_permissions: bool,
     pub is_refreshing: bool,
     pub pending_catalog_reload: bool,
     pub status_text: String,
+    pub quota_state: QuotaState,
     pub handles: ControlHandles,
     pub h_font: HFONT,
 }
@@ -31,13 +41,9 @@ pub struct AppState {
 impl AppState {
     pub fn new(config: AppConfig, catalog: Catalog, data_paths: DataPaths) -> Self {
         let modes = build_mode_items(&catalog.help_modes);
-        let status_text = format!(
-            "モデル一覧: {} ({}モデル)",
-            catalog.source.label_ja(),
-            catalog.models.len()
-        );
         let mut state = Self {
             hwnd_main: 0,
+            continue_session: config.continue_session,
             sandbox: config.sandbox,
             config,
             catalog,
@@ -49,43 +55,51 @@ impl AppState {
             dangerously_skip_permissions: false,
             is_refreshing: false,
             pending_catalog_reload: false,
-            status_text,
+            status_text: String::new(),
+            quota_state: QuotaState::Loading,
             handles: ControlHandles::default(),
             h_font: 0,
         };
         state.apply_initial_selection();
+        state.status_text = state.format_catalog_status();
         state
     }
 
-    pub fn apply_initial_selection(&mut self) {
-        if let Some(m_idx) = self.catalog.models.iter().position(|m| {
-            m.base_name.eq_ignore_ascii_case(&self.config.last_model)
-                || m.base_id.eq_ignore_ascii_case(&self.config.last_model)
-        }) {
-            self.selected_model_idx = m_idx;
-        } else {
-            self.selected_model_idx = 0;
-        }
-
-        self.selected_effort_idx = self
-            .current_model()
+    fn find_effort_index(&self, effort_label: &str) -> usize {
+        self.current_model()
             .and_then(|m| {
                 m.efforts
                     .iter()
-                    .position(|e| e.label.eq_ignore_ascii_case(&self.config.last_effort))
+                    .position(|e| e.label.eq_ignore_ascii_case(effort_label))
             })
-            .unwrap_or(0);
+            .unwrap_or(0)
+    }
 
-        self.selected_mode_idx = self
-            .modes
+    fn find_mode_index(&self, mode_flag: &str) -> usize {
+        self.modes
             .iter()
             .position(|m| {
                 m.flag_value
                     .as_deref()
                     .unwrap_or("")
-                    .eq_ignore_ascii_case(&self.config.last_mode)
+                    .eq_ignore_ascii_case(mode_flag)
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn apply_initial_selection(&mut self) {
+        self.selected_model_idx = self
+            .catalog
+            .models
+            .iter()
+            .position(|m| {
+                m.base_name.eq_ignore_ascii_case(&self.config.last_model)
+                    || m.base_id.eq_ignore_ascii_case(&self.config.last_model)
             })
             .unwrap_or(0);
+
+        self.selected_effort_idx = self.find_effort_index(&self.config.last_effort);
+        self.selected_mode_idx = self.find_mode_index(&self.config.last_mode);
     }
 
     pub fn current_model(&self) -> Option<&ModelGroup> {
@@ -117,14 +131,7 @@ impl AppState {
             self.selected_effort_idx = 0;
             return;
         }
-        self.selected_effort_idx = self
-            .current_model()
-            .and_then(|m| {
-                m.efforts
-                    .iter()
-                    .position(|e| e.label.eq_ignore_ascii_case(&prev_effort_label))
-            })
-            .unwrap_or(0);
+        self.selected_effort_idx = self.find_effort_index(&prev_effort_label);
     }
 
     pub fn reload_catalog(&mut self, new_catalog: Catalog) {
@@ -151,36 +158,9 @@ impl AppState {
             .position(|m| m.base_name.eq_ignore_ascii_case(&prev_model_name))
             .unwrap_or(0);
 
-        self.selected_effort_idx = self
-            .current_model()
-            .and_then(|m| {
-                m.efforts
-                    .iter()
-                    .position(|e| e.label.eq_ignore_ascii_case(&prev_effort_label))
-            })
-            .unwrap_or(0);
-
-        self.selected_mode_idx = self
-            .modes
-            .iter()
-            .position(|m| {
-                m.flag_value
-                    .as_deref()
-                    .unwrap_or("")
-                    .eq_ignore_ascii_case(&prev_mode_val)
-            })
-            .unwrap_or(0);
-
-        let suffix = if self.data_paths.using_fallback_dir {
-            " / 設定先: AppData"
-        } else {
-            ""
-        };
-        self.status_text = format!(
-            "モデル一覧: {} ({}モデル){suffix}",
-            self.catalog.source.label_ja(),
-            self.catalog.models.len()
-        );
+        self.selected_effort_idx = self.find_effort_index(&prev_effort_label);
+        self.selected_mode_idx = self.find_mode_index(&prev_mode_val);
+        self.status_text = self.format_catalog_status();
     }
 
     pub fn build_launch_spec(&self, workspace_input: &str) -> Result<LaunchSpec, String> {
@@ -204,6 +184,7 @@ impl AppState {
             model_id,
             effort,
             mode,
+            continue_session: self.continue_session,
             sandbox: self.sandbox,
             dangerously_skip_permissions: self.dangerously_skip_permissions,
         })
@@ -238,6 +219,7 @@ impl AppState {
             .current_mode()
             .and_then(|m| m.flag_value.clone())
             .unwrap_or_default();
+        self.config.continue_session = self.continue_session;
         self.config.sandbox = self.sandbox;
 
         let text = crate::config::serialize_ini(&self.config);
@@ -245,28 +227,41 @@ impl AppState {
     }
 
     pub fn set_live_status_prefix(&mut self, prefix: &str) {
-        let suffix = if self.data_paths.using_fallback_dir {
-            " / 設定先: AppData"
-        } else {
-            ""
-        };
-        self.status_text = format!("{prefix}{suffix}");
+        self.status_text = self.format_status(prefix);
     }
 
     pub fn initial_status_label(&self) -> String {
-        let mut s = format!(
+        self.format_catalog_status()
+    }
+
+    fn format_status(&self, prefix: &str) -> String {
+        if self.data_paths.using_fallback_dir {
+            format!("{prefix} / 設定先: AppData")
+        } else {
+            prefix.to_string()
+        }
+    }
+
+    fn format_catalog_status(&self) -> String {
+        let prefix = format!(
             "モデル一覧: {} ({}モデル)",
-            if self.catalog.source == CatalogSource::Cache {
-                "キャッシュ使用中"
-            } else {
-                self.catalog.source.label_ja()
-            },
+            self.catalog.source.label_ja(),
             self.catalog.models.len()
         );
-        if self.data_paths.using_fallback_dir {
-            s.push_str(" / 設定先: AppData");
+        self.format_status(&prefix)
+    }
+
+    pub fn format_current_quota_text(&self) -> String {
+        match &self.quota_state {
+            QuotaState::Loading => "残量を取得中...".to_string(),
+            QuotaState::Failed => {
+                "残量を取得できませんでした（「更新」で再取得できます）".to_string()
+            }
+            QuotaState::Loaded(report) => match self.current_model() {
+                Some(m) => format_quota_for_model(report, &m.base_id, &m.base_name),
+                None => "モデルが選択されていません".to_string(),
+            },
         }
-        s
     }
 }
 
@@ -334,5 +329,17 @@ mod tests {
             .build_launch_spec("C:\\Antigravity")
             .expect("valid spec");
         assert_eq!(spec_medium.effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn test_status_label_reflects_fallback_dir_consistently() {
+        let mut paths = test_paths();
+        paths.using_fallback_dir = true;
+        let mut state = AppState::new(AppConfig::default(), Catalog::fallback(), paths);
+        assert!(state.status_text.ends_with(" / 設定先: AppData"));
+        assert_eq!(state.status_text, state.initial_status_label());
+
+        state.reload_catalog(Catalog::fallback());
+        assert!(state.status_text.ends_with(" / 設定先: AppData"));
     }
 }

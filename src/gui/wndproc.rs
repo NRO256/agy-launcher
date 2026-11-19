@@ -3,17 +3,20 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr::null_mut;
 
-use crate::app::AppState;
+use crate::app::{AppState, QuotaState};
 use crate::catalog::load_catalog_from_cache;
+use crate::command::resolve_workspace_path_input;
 use crate::process::{
-    WM_APP_CATALOG_UPDATED, current_unix_secs, launch_terminal, spawn_refresh_cache_and_watch,
+    WM_APP_CATALOG_UPDATED, WM_APP_QUOTA_UPDATED, current_unix_secs, launch_terminal,
+    spawn_quota_fetch_and_watch, spawn_refresh_cache_and_watch, take_latest_quota_result,
 };
 
 use super::controls::{
-    ControlHandles, IDC_CLOSE_BTN, IDC_COPY_BTN, IDC_EFFORT_COMBO, IDC_MODE_COMBO, IDC_MODEL_COMBO,
-    IDC_MODEL_REFRESH, IDC_OPEN_BTN, IDC_SANDBOX_CHK, IDC_SKIP_PERM_CHK, IDC_WS_BROWSE,
-    IDC_WS_COMBO, apply_font, create_controls, get_combo_sel, is_any_catalog_combo_dropped,
-    is_checkbox_checked, layout_controls, set_checkbox, set_combo_items, set_status_text,
+    ControlHandles, IDC_CLOSE_BTN, IDC_CONTINUE_CHK, IDC_COPY_BTN, IDC_EFFORT_COMBO,
+    IDC_MODE_COMBO, IDC_MODEL_COMBO, IDC_MODEL_REFRESH, IDC_OPEN_BTN, IDC_SANDBOX_CHK,
+    IDC_SKIP_PERM_CHK, IDC_WS_BROWSE, IDC_WS_COMBO, apply_font, create_controls, get_combo_sel,
+    is_any_catalog_combo_dropped, is_checkbox_checked, layout_controls, set_checkbox,
+    set_combo_items, set_quota_text, set_status_text,
 };
 use super::ffi::*;
 use super::helpers::{
@@ -67,15 +70,23 @@ fn handle_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LR
             0
         }
         WM_APP_CATALOG_UPDATED => {
-            on_catalog_updated(hwnd, w_param != 0);
+            on_catalog_updated(w_param != 0);
+            0
+        }
+        WM_APP_QUOTA_UPDATED => {
+            on_quota_updated();
             0
         }
         WM_DPICHANGED => {
             on_dpi_changed(hwnd, w_param, l_param);
             0
         }
+        WM_DROPFILES => {
+            on_drop_files(w_param);
+            0
+        }
         WM_CLOSE => {
-            save_current_config(hwnd);
+            save_current_config();
             unsafe {
                 DestroyWindow(hwnd);
             }
@@ -103,6 +114,9 @@ fn handle_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LR
 }
 
 fn on_create(hwnd: HWND) {
+    unsafe {
+        DragAcceptFiles(hwnd, 1);
+    }
     let h_inst = unsafe { GetModuleHandleW(null_mut()) };
     let handles = create_controls(hwnd, h_inst);
     let dpi = get_window_dpi(hwnd);
@@ -120,76 +134,113 @@ fn on_create(hwnd: HWND) {
     })
     .unwrap_or(false);
 
-    sync_all_controls_from_state(hwnd);
+    sync_all_controls_from_state();
 
     if need_refresh {
         start_background_refresh(hwnd);
     }
+    start_quota_fetch(hwnd);
 }
 
-fn sync_all_controls_from_state(hwnd: HWND) {
-    let snapshot = with_state(|s| {
-        let ws_items: Vec<String> = s.config.workspaces.clone();
-        let model_names: Vec<String> = s
+struct CatalogComboSnapshot {
+    handles: ControlHandles,
+    model_names: Vec<String>,
+    model_idx: usize,
+    effort_labels: Vec<String>,
+    effort_idx: usize,
+    mode_labels: Vec<String>,
+    mode_idx: usize,
+    status_text: String,
+}
+
+impl CatalogComboSnapshot {
+    fn from_state(s: &AppState, status_text: String) -> Self {
+        let model_names = s
             .catalog
             .models
             .iter()
             .map(|m| m.base_name.clone())
             .collect();
-        let effort_labels: Vec<String> = s
+        let effort_labels = s
             .current_model()
             .map(|m| m.efforts.iter().map(|e| e.label.clone()).collect())
             .unwrap_or_default();
-        let mode_labels: Vec<String> = s.modes.iter().map(|m| m.label.clone()).collect();
-        (
-            s.handles,
-            ws_items,
+        let mode_labels = s.modes.iter().map(|m| m.label.clone()).collect();
+        Self {
+            handles: s.handles,
             model_names,
-            s.selected_model_idx,
+            model_idx: s.selected_model_idx,
             effort_labels,
-            s.selected_effort_idx,
+            effort_idx: s.selected_effort_idx,
             mode_labels,
-            s.selected_mode_idx,
+            mode_idx: s.selected_mode_idx,
+            status_text,
+        }
+    }
+
+    fn apply_to_controls(&self) {
+        set_combo_items(self.handles.model_combo, &self.model_names, self.model_idx);
+        set_combo_items(
+            self.handles.effort_combo,
+            &self.effort_labels,
+            self.effort_idx,
+        );
+        set_combo_items(self.handles.mode_combo, &self.mode_labels, self.mode_idx);
+        set_status_text(&self.handles, &self.status_text);
+    }
+}
+
+fn sync_all_controls_from_state() {
+    let snapshot = with_state(|s| {
+        (
+            CatalogComboSnapshot::from_state(s, s.initial_status_label()),
+            s.config.workspaces.clone(),
+            s.continue_session,
             s.sandbox,
             s.dangerously_skip_permissions,
-            s.initial_status_label(),
         )
     });
 
-    let Some((
-        handles,
-        ws_items,
-        model_names,
-        model_idx,
-        effort_labels,
-        effort_idx,
-        mode_labels,
-        mode_idx,
-        sandbox,
-        skip_perm,
-        status_label,
-    )) = snapshot
-    else {
+    let Some((catalog_ui, ws_items, continue_session, sandbox, skip_perm)) = snapshot else {
         return;
     };
 
-    let ws_refs: Vec<&str> = ws_items.iter().map(String::as_str).collect();
-    set_combo_items(handles.ws_combo, &ws_refs, 0);
+    set_combo_items(catalog_ui.handles.ws_combo, &ws_items, 0);
+    catalog_ui.apply_to_controls();
+    set_checkbox(catalog_ui.handles.continue_chk, continue_session);
+    set_checkbox(catalog_ui.handles.sandbox_chk, sandbox);
+    set_checkbox(catalog_ui.handles.skip_perm_chk, skip_perm);
+    update_quota_control();
+    update_preview_control();
+}
 
-    let model_refs: Vec<&str> = model_names.iter().map(String::as_str).collect();
-    set_combo_items(handles.model_combo, &model_refs, model_idx);
+fn update_quota_control() {
+    let data = with_state(|s| (s.handles, s.format_current_quota_text()));
+    if let Some((handles, text)) = data {
+        set_quota_text(&handles, &text);
+    }
+}
 
-    let effort_refs: Vec<&str> = effort_labels.iter().map(String::as_str).collect();
-    set_combo_items(handles.effort_combo, &effort_refs, effort_idx);
+fn start_quota_fetch(hwnd: HWND) {
+    if spawn_quota_fetch_and_watch(hwnd) {
+        with_state_mut(|s| {
+            s.quota_state = QuotaState::Loading;
+        });
+        update_quota_control();
+    }
+}
 
-    let mode_refs: Vec<&str> = mode_labels.iter().map(String::as_str).collect();
-    set_combo_items(handles.mode_combo, &mode_refs, mode_idx);
-
-    set_checkbox(handles.sandbox_chk, sandbox);
-    set_checkbox(handles.skip_perm_chk, skip_perm);
-    set_status_text(&handles, &status_label);
-
-    update_preview_control(hwnd);
+fn on_quota_updated() {
+    let Some(res) = take_latest_quota_result() else {
+        return;
+    };
+    with_state_mut(|s| {
+        s.quota_state = match res {
+            Ok(report) => QuotaState::Loaded(report),
+            Err(_) => QuotaState::Failed,
+        };
+    });
+    update_quota_control();
 }
 
 fn sync_effort_combo_only() {
@@ -201,14 +252,12 @@ fn sync_effort_combo_only() {
         (s.handles.effort_combo, labels, s.selected_effort_idx)
     });
     if let Some((hwnd_combo, labels, idx)) = data {
-        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        set_combo_items(hwnd_combo, &refs, idx);
+        set_combo_items(hwnd_combo, &labels, idx);
     }
 }
 
-fn update_preview_control(_hwnd: HWND) {
-    let handles = with_state(|s| s.handles);
-    let Some(handles) = handles else {
+fn update_preview_control() {
+    let Some(handles) = get_handles_snapshot() else {
         return;
     };
     let ws_text = get_window_text(handles.ws_combo);
@@ -220,14 +269,14 @@ fn start_background_refresh(hwnd: HWND) {
     let started = with_state_mut(|s| {
         if s.is_refreshing {
             s.set_live_status_prefix("モデル一覧: 現在バックグラウンドで更新中です");
-            return (false, Some((s.handles, s.status_text.clone())));
+            return (false, s.handles, s.status_text.clone());
         }
         s.is_refreshing = true;
         s.set_live_status_prefix("モデル一覧: 最新情報を取得中...");
-        (true, Some((s.handles, s.status_text.clone())))
+        (true, s.handles, s.status_text.clone())
     });
 
-    if let Some((do_spawn, Some((handles, status)))) = started {
+    if let Some((do_spawn, handles, status)) = started {
         set_status_text(&handles, &status);
         if do_spawn {
             spawn_refresh_cache_and_watch(hwnd);
@@ -235,7 +284,7 @@ fn start_background_refresh(hwnd: HWND) {
     }
 }
 
-fn on_catalog_updated(hwnd: HWND, success: bool) {
+fn on_catalog_updated(success: bool) {
     let info = with_state_mut(|s| {
         s.is_refreshing = false;
         if !success {
@@ -250,15 +299,14 @@ fn on_catalog_updated(hwnd: HWND, success: bool) {
     });
 
     match info {
-        Some((true, _)) => apply_reloaded_catalog(hwnd),
+        Some((true, _)) => apply_reloaded_catalog(),
         Some((false, Some((handles, status)))) => set_status_text(&handles, &status),
         _ => {}
     }
 }
 
-fn apply_reloaded_catalog(hwnd: HWND) {
-    let cache_path = with_state(|s| s.data_paths.cache_path.clone());
-    let Some(cache_path) = cache_path else {
+fn apply_reloaded_catalog() {
+    let Some(cache_path) = with_state(|s| s.data_paths.cache_path.clone()) else {
         return;
     };
     let new_catalog = load_catalog_from_cache(&cache_path);
@@ -266,51 +314,13 @@ fn apply_reloaded_catalog(hwnd: HWND) {
     let ui_data = with_state_mut(|s| {
         s.pending_catalog_reload = false;
         s.reload_catalog(new_catalog);
-        let model_names: Vec<String> = s
-            .catalog
-            .models
-            .iter()
-            .map(|m| m.base_name.clone())
-            .collect();
-        let effort_labels: Vec<String> = s
-            .current_model()
-            .map(|m| m.efforts.iter().map(|e| e.label.clone()).collect())
-            .unwrap_or_default();
-        let mode_labels: Vec<String> = s.modes.iter().map(|m| m.label.clone()).collect();
-        (
-            s.handles,
-            model_names,
-            s.selected_model_idx,
-            effort_labels,
-            s.selected_effort_idx,
-            mode_labels,
-            s.selected_mode_idx,
-            s.status_text.clone(),
-        )
+        CatalogComboSnapshot::from_state(s, s.status_text.clone())
     });
 
-    if let Some((
-        handles,
-        model_names,
-        model_idx,
-        effort_labels,
-        effort_idx,
-        mode_labels,
-        mode_idx,
-        status,
-    )) = ui_data
-    {
-        let m_refs: Vec<&str> = model_names.iter().map(String::as_str).collect();
-        set_combo_items(handles.model_combo, &m_refs, model_idx);
-
-        let e_refs: Vec<&str> = effort_labels.iter().map(String::as_str).collect();
-        set_combo_items(handles.effort_combo, &e_refs, effort_idx);
-
-        let md_refs: Vec<&str> = mode_labels.iter().map(String::as_str).collect();
-        set_combo_items(handles.mode_combo, &md_refs, mode_idx);
-
-        set_status_text(&handles, &status);
-        update_preview_control(hwnd);
+    if let Some(catalog_ui) = ui_data {
+        catalog_ui.apply_to_controls();
+        update_quota_control();
+        update_preview_control();
     }
 }
 
@@ -320,66 +330,74 @@ fn on_command(hwnd: HWND, w_param: WPARAM) {
 
     match (ctrl_id, notify) {
         (IDC_WS_COMBO, CBN_SELCHANGE) => {
-            if let Some(handles) = with_state(|s| s.handles)
+            if let Some(handles) = get_handles_snapshot()
                 && let Some(idx) = get_combo_sel(handles.ws_combo)
                 && let Some(ws) = with_state(|s| s.config.workspaces.get(idx).cloned()).flatten()
             {
                 set_window_text(handles.ws_combo, &ws);
             }
-            update_preview_control(hwnd);
+            update_preview_control();
         }
         (IDC_WS_COMBO, CBN_EDITCHANGE) => {
-            update_preview_control(hwnd);
+            update_preview_control();
         }
         (IDC_WS_BROWSE, BN_CLICKED) => {
             on_browse_workspace(hwnd);
         }
         (IDC_MODEL_COMBO, CBN_SELCHANGE) => {
-            if let Some(handles) = with_state(|s| s.handles)
+            if let Some(handles) = get_handles_snapshot()
                 && let Some(idx) = get_combo_sel(handles.model_combo)
             {
                 with_state_mut(|s| s.select_model(idx));
                 sync_effort_combo_only();
-                update_preview_control(hwnd);
+                update_quota_control();
+                update_preview_control();
             }
         }
         (IDC_MODEL_COMBO | IDC_EFFORT_COMBO, CBN_CLOSEUP) => {
-            let pending = with_state(|s| s.pending_catalog_reload).unwrap_or(false);
-            if pending {
-                apply_reloaded_catalog(hwnd);
+            if with_state(|s| s.pending_catalog_reload).unwrap_or(false) {
+                apply_reloaded_catalog();
             }
         }
         (IDC_EFFORT_COMBO, CBN_SELCHANGE) => {
-            if let Some(handles) = with_state(|s| s.handles)
+            if let Some(handles) = get_handles_snapshot()
                 && let Some(idx) = get_combo_sel(handles.effort_combo)
             {
                 with_state_mut(|s| s.selected_effort_idx = idx);
-                update_preview_control(hwnd);
+                update_preview_control();
             }
         }
         (IDC_MODEL_REFRESH, BN_CLICKED) => {
             start_background_refresh(hwnd);
+            start_quota_fetch(hwnd);
         }
         (IDC_MODE_COMBO, CBN_SELCHANGE) => {
-            if let Some(handles) = with_state(|s| s.handles)
+            if let Some(handles) = get_handles_snapshot()
                 && let Some(idx) = get_combo_sel(handles.mode_combo)
             {
                 with_state_mut(|s| s.selected_mode_idx = idx);
-                update_preview_control(hwnd);
+                update_preview_control();
+            }
+        }
+        (IDC_CONTINUE_CHK, BN_CLICKED) => {
+            if let Some(handles) = get_handles_snapshot() {
+                let checked = is_checkbox_checked(handles.continue_chk);
+                with_state_mut(|s| s.continue_session = checked);
+                update_preview_control();
             }
         }
         (IDC_SANDBOX_CHK, BN_CLICKED) => {
-            if let Some(handles) = with_state(|s| s.handles) {
+            if let Some(handles) = get_handles_snapshot() {
                 let checked = is_checkbox_checked(handles.sandbox_chk);
                 with_state_mut(|s| s.sandbox = checked);
-                update_preview_control(hwnd);
+                update_preview_control();
             }
         }
         (IDC_SKIP_PERM_CHK, BN_CLICKED) => {
-            if let Some(handles) = with_state(|s| s.handles) {
+            if let Some(handles) = get_handles_snapshot() {
                 let checked = is_checkbox_checked(handles.skip_perm_chk);
                 with_state_mut(|s| s.dangerously_skip_permissions = checked);
-                update_preview_control(hwnd);
+                update_preview_control();
             }
         }
         (IDC_COPY_BTN, BN_CLICKED) => {
@@ -389,7 +407,7 @@ fn on_command(hwnd: HWND, w_param: WPARAM) {
             on_open_terminal(hwnd);
         }
         (IDC_CLOSE_BTN, BN_CLICKED) => {
-            save_current_config(hwnd);
+            save_current_config();
             unsafe {
                 DestroyWindow(hwnd);
             }
@@ -401,9 +419,9 @@ fn on_command(hwnd: HWND, w_param: WPARAM) {
 fn on_browse_workspace(hwnd: HWND) {
     match pick_folder_dialog(hwnd) {
         Ok(Some(folder)) => {
-            if let Some(handles) = with_state(|s| s.handles) {
+            if let Some(handles) = get_handles_snapshot() {
                 set_window_text(handles.ws_combo, &folder);
-                update_preview_control(hwnd);
+                update_preview_control();
             }
         }
         Ok(None) => {}
@@ -414,7 +432,7 @@ fn on_browse_workspace(hwnd: HWND) {
 }
 
 fn on_copy_preview(hwnd: HWND) {
-    let Some(handles) = with_state(|s| s.handles) else {
+    let Some(handles) = get_handles_snapshot() else {
         return;
     };
     let text = get_window_text(handles.preview_edit);
@@ -423,10 +441,10 @@ fn on_copy_preview(hwnd: HWND) {
     }
     match copy_text_to_clipboard(hwnd, &text) {
         Ok(()) => {
-            with_state_mut(|s| {
-                s.set_live_status_prefix("コマンドをクリップボードにコピーしました")
-            });
-            if let Some(status) = with_state(|s| s.status_text.clone()) {
+            if let Some(status) = with_state_mut(|s| {
+                s.set_live_status_prefix("コマンドをクリップボードにコピーしました");
+                s.status_text.clone()
+            }) {
                 set_status_text(&handles, &status);
             }
         }
@@ -489,12 +507,57 @@ fn on_open_terminal(hwnd: HWND) {
     }
 }
 
-fn save_current_config(hwnd: HWND) {
-    let _ = hwnd;
+fn save_current_config() {
     let handles = with_state(|s| s.handles);
     if let Some(h) = handles {
         let ws = get_window_text(h.ws_combo);
         let _ = with_state_mut(|s| s.save_config(&ws));
+    }
+}
+
+fn on_drop_files(h_drop: WPARAM) {
+    let len = unsafe { DragQueryFileW(h_drop, 0, null_mut(), 0) };
+    let dropped = if len > 0 {
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let copied = unsafe { DragQueryFileW(h_drop, 0, buf.as_mut_ptr(), len + 1) };
+        if copied > 0 {
+            Some(String::from_utf16_lossy(&buf[..(copied as usize)]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    unsafe {
+        DragFinish(h_drop);
+    }
+
+    let Some(raw_path) = dropped else {
+        return;
+    };
+    let Some(resolved_dir) = resolve_workspace_path_input(&raw_path) else {
+        if let Some(handles) = get_handles_snapshot()
+            && let Some(status) = with_state_mut(|s| {
+                s.set_live_status_prefix(
+                    "ドロップされた項目を有効なフォルダとして認識できませんでした",
+                );
+                s.status_text.clone()
+            })
+        {
+            set_status_text(&handles, &status);
+        }
+        return;
+    };
+
+    if let Some(handles) = get_handles_snapshot() {
+        set_window_text(handles.ws_combo, &resolved_dir);
+        update_preview_control();
+        if let Some(status) = with_state_mut(|s| {
+            s.set_live_status_prefix("ドロップされたフォルダをワークスペースに設定しました");
+            s.status_text.clone()
+        }) {
+            set_status_text(&handles, &status);
+        }
     }
 }
 
@@ -512,6 +575,15 @@ fn on_dpi_changed(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) {
         );
     }
 
+    let mut client_rect = RECT::default();
+    let client_w = if unsafe { GetClientRect(hwnd, &raw mut client_rect) } != 0
+        && client_rect.right > client_rect.left
+    {
+        client_rect.right - client_rect.left
+    } else {
+        super::helpers::scale_dpi(620, new_dpi)
+    };
+
     let new_font = create_ui_font(new_dpi);
     let data = with_state_mut(|s| {
         let old_font = s.h_font;
@@ -525,7 +597,7 @@ fn on_dpi_changed(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) {
                 DeleteObject(old_font);
             }
         }
-        layout_controls(&handles, new_rect.right - new_rect.left, new_dpi);
+        layout_controls(&handles, client_w, new_dpi);
     }
 }
 

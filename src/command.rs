@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use crate::catalog::is_valid_token_value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6,8 +8,27 @@ pub struct LaunchSpec {
     pub model_id: String,
     pub effort: Option<String>,
     pub mode: Option<String>,
+    pub continue_session: bool,
     pub sandbox: bool,
     pub dangerously_skip_permissions: bool,
+}
+
+pub fn resolve_workspace_path_input(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if path.is_dir() {
+        return Some(trimmed.to_string());
+    }
+    if path.is_file() {
+        return path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+            .map(|p| p.to_string_lossy().into_owned());
+    }
+    None
 }
 
 pub fn validate_workspace_str(workspace: &str) -> Result<&str, String> {
@@ -25,7 +46,9 @@ pub fn build_agy_args(spec: &LaunchSpec) -> Result<Vec<String>, String> {
     if !is_valid_token_value(&spec.model_id) {
         return Err("選択されたモデルIDが不正です。".to_string());
     }
-    let mut args = vec!["--model".to_string(), spec.model_id.clone()];
+    let mut args = Vec::with_capacity(8);
+    args.push("--model".to_string());
+    args.push(spec.model_id.clone());
 
     if let Some(ref effort) = spec.effort {
         if !is_valid_token_value(effort) {
@@ -43,6 +66,10 @@ pub fn build_agy_args(spec: &LaunchSpec) -> Result<Vec<String>, String> {
         args.push(mode.clone());
     }
 
+    if spec.continue_session {
+        args.push("--continue".to_string());
+    }
+
     if spec.sandbox {
         args.push("--sandbox".to_string());
     }
@@ -56,12 +83,14 @@ pub fn build_agy_args(spec: &LaunchSpec) -> Result<Vec<String>, String> {
 
 pub fn build_preview_command(spec: &LaunchSpec) -> Result<String, String> {
     let args = build_agy_args(spec)?;
-    let mut parts = Vec::with_capacity(args.len() + 1);
-    parts.push("agy".to_string());
-    for a in args {
-        parts.push(a);
+    let cap = 3 + args.iter().map(|a| a.len() + 1).sum::<usize>();
+    let mut out = String::with_capacity(cap);
+    out.push_str("agy");
+    for a in &args {
+        out.push(' ');
+        out.push_str(a);
     }
-    Ok(parts.join(" "))
+    Ok(out)
 }
 
 pub fn escape_pwsh_single_quoted(s: &str) -> String {
@@ -83,7 +112,7 @@ pub fn build_pwsh_script(
     args: &[String],
     include_cd_in_script: Option<&str>,
 ) -> String {
-    let mut script = String::new();
+    let mut script = String::with_capacity(256);
     if let Some(ws) = include_cd_in_script {
         script.push_str("Set-Location -LiteralPath ");
         script.push_str(&escape_pwsh_single_quoted(ws));
@@ -148,7 +177,7 @@ pub fn build_wt_args(
     encoded_cmd: &str,
     use_wt_dir_flag: bool,
 ) -> Vec<String> {
-    let mut args = Vec::new();
+    let mut args = Vec::with_capacity(if use_wt_dir_flag { 8 } else { 6 });
     if use_wt_dir_flag {
         args.push("-d".to_string());
         args.push(workspace.to_string());
@@ -173,6 +202,7 @@ mod tests {
             model_id: "gemini-4-hydrogen-high".to_string(),
             effort: None,
             mode: Some("plan".to_string()),
+            continue_session: true,
             sandbox: true,
             dangerously_skip_permissions: false,
         };
@@ -183,6 +213,7 @@ mod tests {
                 "gemini-4-hydrogen-high",
                 "--mode",
                 "plan",
+                "--continue",
                 "--sandbox"
             ]
         );
@@ -192,6 +223,7 @@ mod tests {
             model_id: "gemini-pro-orchestrator-g1-pro".to_string(),
             effort: Some("high".to_string()),
             mode: None,
+            continue_session: false,
             sandbox: false,
             dangerously_skip_permissions: true,
         };
@@ -208,10 +240,41 @@ mod tests {
             model_id: "--evil".to_string(),
             effort: None,
             mode: None,
+            continue_session: false,
             sandbox: false,
             dangerously_skip_permissions: false,
         };
         assert!(build_agy_args(&bad).is_err());
+    }
+
+    #[test]
+    fn test_resolve_workspace_path_input() {
+        let tmp = std::env::temp_dir().join(format!("agy_launcher_cmd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let file = tmp.join("sample.txt");
+        std::fs::write(&file, "hi").expect("write");
+
+        let dir_str = tmp.to_string_lossy().into_owned();
+        let quoted_dir = format!("  \"{dir_str}\"  ");
+        assert_eq!(
+            resolve_workspace_path_input(&quoted_dir).as_deref(),
+            Some(dir_str.as_str())
+        );
+
+        let file_str = file.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_workspace_path_input(&file_str).as_deref(),
+            Some(dir_str.as_str())
+        );
+
+        assert_eq!(
+            resolve_workspace_path_input("C:\\__nonexistent_agy_dir__"),
+            None
+        );
+        assert_eq!(resolve_workspace_path_input("   "), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

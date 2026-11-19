@@ -4,11 +4,20 @@ use std::ptr::{copy_nonoverlapping, null_mut};
 
 use super::ffi::*;
 
-pub(crate) fn to_wide(s: &str) -> Vec<u16> {
-    OsStr::new(s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+pub(crate) fn to_wide<S: AsRef<OsStr>>(s: S) -> Vec<u16> {
+    s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+pub(crate) struct HandleGuard(pub(crate) HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
 }
 
 /// # Safety
@@ -102,15 +111,41 @@ pub(crate) fn create_ui_font(dpi: u32) -> HFONT {
             lfPitchAndFamily: DEFAULT_PITCH,
             ..Default::default()
         };
-        let wide_face: Vec<u16> = face.encode_utf16().collect();
-        let copy_len = wide_face.len().min(lf.lfFaceName.len() - 1);
-        lf.lfFaceName[..copy_len].copy_from_slice(&wide_face[..copy_len]);
+        let max_chars = lf.lfFaceName.len() - 1;
+        for (dst, unit) in lf.lfFaceName[..max_chars]
+            .iter_mut()
+            .zip(face.encode_utf16())
+        {
+            *dst = unit;
+        }
         let h_font = unsafe { CreateFontIndirectW(&raw const lf) };
         if h_font != 0 {
             return h_font;
         }
     }
     0
+}
+
+struct ClipboardGuard;
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        unsafe {
+            CloseClipboard();
+        }
+    }
+}
+
+struct GlobalMemGuard(HANDLE);
+
+impl Drop for GlobalMemGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                GlobalFree(self.0);
+            }
+        }
+    }
 }
 
 pub(crate) fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> Result<(), String> {
@@ -121,26 +156,27 @@ pub(crate) fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> Result<(), Strin
         if OpenClipboard(hwnd) == 0 {
             return Err("クリップボードを開けませんでした。".to_string());
         }
+        let _clipboard_guard = ClipboardGuard;
         EmptyClipboard();
+
         let h_mem = GlobalAlloc(GMEM_MOVEABLE, bytes_len);
         if h_mem == 0 {
-            CloseClipboard();
             return Err("クリップボード用メモリ確保に失敗しました。".to_string());
         }
+        let mut mem_guard = GlobalMemGuard(h_mem);
+
         let ptr = GlobalLock(h_mem);
         if ptr.is_null() {
-            GlobalFree(h_mem);
-            CloseClipboard();
             return Err("クリップボード用メモリのロックに失敗しました。".to_string());
         }
         copy_nonoverlapping(wide.as_ptr(), ptr.cast::<u16>(), wide.len());
         GlobalUnlock(h_mem);
+
         if SetClipboardData(CF_UNICODETEXT, h_mem) == 0 {
-            GlobalFree(h_mem);
-            CloseClipboard();
             return Err("クリップボードへの設定に失敗しました。".to_string());
         }
-        CloseClipboard();
+        // SetClipboardData 成功後はクリップボードがメモリ所有権を引き継ぐため解放しない
+        mem_guard.0 = 0;
     }
     Ok(())
 }

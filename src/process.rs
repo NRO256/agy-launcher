@@ -3,37 +3,32 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::catalog::{
-    CatalogSource, build_catalog, parse_help_choices, parse_models_tsv, serialize_cache,
-};
+use crate::catalog::{parse_help_choices, parse_models_tsv, serialize_cache};
 use crate::command::{
     LaunchSpec, build_agy_args, build_pwsh_script, build_wt_args, encode_utf16le_base64,
 };
 use crate::config::atomic_write_file;
 use crate::gui::ffi::{
     AssignProcessToJobObject, CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, CloseHandle, CreateJobObjectW,
-    CreateMutexW, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, IsWindow,
+    CreateMutexW, DWORD, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, IsWindow,
     JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, PostMessageW, ReleaseMutex, SetInformationJobObject,
-    WAIT_ABANDONED, WAIT_OBJECT_0, WaitForSingleObject,
+    WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitForSingleObject,
 };
+use crate::gui::helpers::{HandleGuard, to_wide};
+use crate::quota::{QuotaReport, parse_usage_json};
 
 pub const REFRESH_TIMEOUT_MS: u64 = 45_000;
+pub const QUOTA_TIMEOUT_MS: u64 = 20_000;
 pub const WM_APP_CATALOG_UPDATED: u32 = crate::gui::ffi::WM_APP + 1;
+pub const WM_APP_QUOTA_UPDATED: u32 = crate::gui::ffi::WM_APP + 2;
 
-struct HandleGuard(HANDLE);
-
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
-}
+static QUOTA_FETCHING: AtomicBool = AtomicBool::new(false);
+static LATEST_QUOTA_RESULT: Mutex<Option<Result<QuotaReport, String>>> = Mutex::new(None);
 
 struct OwnedMutexGuard {
     handle: HANDLE,
@@ -70,27 +65,18 @@ pub fn find_executable(name: &str) -> Option<PathBuf> {
         }
     }
 
-    if name.eq_ignore_ascii_case("agy.exe")
-        && let Some(local_app) = std::env::var_os("LOCALAPPDATA")
-    {
-        let candidate = PathBuf::from(local_app)
-            .join("agy")
-            .join("bin")
-            .join("agy.exe");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-
-    if name.eq_ignore_ascii_case("wt.exe")
-        && let Some(local_app) = std::env::var_os("LOCALAPPDATA")
-    {
-        let candidate = PathBuf::from(local_app)
-            .join("Microsoft")
-            .join("WindowsApps")
-            .join("wt.exe");
-        if candidate.exists() {
-            return Some(candidate);
+    if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+        let base = PathBuf::from(local_app);
+        if name.eq_ignore_ascii_case("agy.exe") {
+            let candidate = base.join("agy").join("bin").join("agy.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        } else if name.eq_ignore_ascii_case("wt.exe") {
+            let candidate = base.join("Microsoft").join("WindowsApps").join("wt.exe");
+            if candidate.exists() {
+                return Some(candidate);
+            }
         }
     }
 
@@ -160,28 +146,34 @@ pub fn run_command_with_timeout(
         buf
     });
 
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Ok(st),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(format!(
-                        "{} が制限時間（{}秒）内に完了しませんでした。",
-                        exe.display(),
-                        timeout_ms / 1000
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                break Err(format!("プロセス待機エラー: {e}"));
-            }
+    let wait_res = unsafe {
+        WaitForSingleObject(
+            child.as_raw_handle() as HANDLE,
+            timeout_ms.min(DWORD::MAX as u64) as DWORD,
+        )
+    };
+    let status = match wait_res {
+        WAIT_OBJECT_0 => child
+            .wait()
+            .map_err(|e| format!("プロセス待機エラー: {e}"))?,
+        WAIT_TIMEOUT => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "{} が制限時間（{}秒）内に完了しませんでした。",
+                exe.display(),
+                timeout_ms / 1000
+            ));
         }
-    }?;
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "プロセス待機エラー: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    };
 
     let stdout_bytes = out_handle.join().unwrap_or_default();
     let stderr_bytes = err_handle.join().unwrap_or_default();
@@ -210,7 +202,7 @@ pub fn run_command_with_timeout(
 }
 
 pub fn execute_refresh_cache_worker(cache_path: &Path) -> Result<(), String> {
-    let mutex_name: Vec<u16> = "Local\\AgyLauncherRefreshMutex\0".encode_utf16().collect();
+    let mutex_name = to_wide("Local\\AgyLauncherRefreshMutex");
     let h_mutex = unsafe { CreateMutexW(std::ptr::null_mut(), 0, mutex_name.as_ptr()) };
     if h_mutex == 0 {
         return Err("更新排他ミューテックスの作成に失敗しました。".to_string());
@@ -248,19 +240,18 @@ pub fn execute_refresh_cache_worker(cache_path: &Path) -> Result<(), String> {
     let help_out = run_command_with_timeout(&agy_exe, &["--help"], 10_000).unwrap_or_default();
     let (help_efforts, help_modes) = parse_help_choices(&help_out);
 
-    // パース妥当性を検証
     let now = current_unix_secs();
-    let _catalog = build_catalog(
-        &entries,
-        help_efforts.clone(),
-        help_modes.clone(),
-        now,
-        CatalogSource::Live,
-    );
-
     let cache_text = serialize_cache(&entries, &help_efforts, &help_modes, now);
     atomic_write_file(cache_path, &cache_text)?;
     Ok(())
+}
+
+fn post_catalog_updated(hwnd: HWND, success: bool) {
+    unsafe {
+        if IsWindow(hwnd) != 0 {
+            PostMessageW(hwnd, WM_APP_CATALOG_UPDATED, usize::from(success), 0);
+        }
+    }
 }
 
 pub fn spawn_refresh_cache_and_watch(hwnd: HWND) {
@@ -275,24 +266,13 @@ pub fn spawn_refresh_cache_and_watch(hwnd: HWND) {
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
     else {
-        unsafe {
-            if IsWindow(hwnd) != 0 {
-                PostMessageW(hwnd, WM_APP_CATALOG_UPDATED, 0, 0);
-            }
-        }
+        post_catalog_updated(hwnd, false);
         return;
     };
 
     std::thread::spawn(move || {
-        let success = match child.wait() {
-            Ok(st) => st.success(),
-            Err(_) => false,
-        };
-        unsafe {
-            if IsWindow(hwnd) != 0 {
-                PostMessageW(hwnd, WM_APP_CATALOG_UPDATED, if success { 1 } else { 0 }, 0);
-            }
-        }
+        let success = child.wait().is_ok_and(|st| st.success());
+        post_catalog_updated(hwnd, success);
     });
 }
 
@@ -339,4 +319,45 @@ pub fn launch_terminal(spec: &LaunchSpec) -> Result<(), String> {
         .map_err(|e| format!("ターミナルの起動に失敗しました: {e}"))?;
 
     Ok(())
+}
+
+pub fn take_latest_quota_result() -> Option<Result<QuotaReport, String>> {
+    LATEST_QUOTA_RESULT
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+}
+
+pub fn spawn_quota_fetch_and_watch(hwnd: HWND) -> bool {
+    if QUOTA_FETCHING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+
+    std::thread::spawn(move || {
+        let res = fetch_quota_sync();
+        if let Ok(mut guard) = LATEST_QUOTA_RESULT.lock() {
+            *guard = Some(res);
+        }
+        QUOTA_FETCHING.store(false, Ordering::Release);
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                PostMessageW(hwnd, WM_APP_QUOTA_UPDATED, 0, 0);
+            }
+        }
+    });
+    true
+}
+
+fn fetch_quota_sync() -> Result<QuotaReport, String> {
+    let agy_exe = find_executable("agy.exe")
+        .ok_or_else(|| "agy.exe が PATH 上に見つかりません。".to_string())?;
+    let out = run_command_with_timeout(
+        &agy_exe,
+        &["-p", "/usage", "--output-format", "json"],
+        QUOTA_TIMEOUT_MS,
+    )?;
+    parse_usage_json(&out, current_unix_secs())
 }
