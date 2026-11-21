@@ -2,6 +2,8 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{copy_nonoverlapping, null_mut};
 
+use crate::command::resolve_workspace_path_input;
+
 use super::ffi::*;
 
 pub(crate) fn to_wide<S: AsRef<OsStr>>(s: S) -> Vec<u16> {
@@ -49,7 +51,25 @@ pub(crate) fn get_window_text(hwnd: HWND) -> String {
     if copied <= 0 {
         return String::new();
     }
-    String::from_utf16_lossy(&buf[..(copied as usize)])
+    let n = (copied as usize).min(buf.len());
+    String::from_utf16_lossy(&buf[..n])
+}
+
+pub(crate) fn get_combo_item_text(hwnd_combo: HWND, idx: usize) -> Option<String> {
+    if hwnd_combo == 0 {
+        return None;
+    }
+    let len = unsafe { SendMessageW(hwnd_combo, CB_GETLBTEXTLEN, idx, 0) };
+    if len == CB_ERR || len < 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (len as usize) + 1];
+    let copied = unsafe { SendMessageW(hwnd_combo, CB_GETLBTEXT, idx, buf.as_mut_ptr() as LPARAM) };
+    if copied == CB_ERR || copied < 0 {
+        return None;
+    }
+    let n = (copied as usize).min(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n]))
 }
 
 pub(crate) fn set_window_text(hwnd: HWND, text: &str) {
@@ -95,35 +115,9 @@ pub(crate) fn get_window_dpi(hwnd: HWND) -> u32 {
 }
 
 pub(crate) fn scale_dpi(px_at_96: i32, dpi: u32) -> i32 {
-    ((px_at_96 as i64 * dpi as i64) + 48) as i32 / 96
-}
-
-pub(crate) fn create_ui_font(dpi: u32) -> HFONT {
-    let height = -scale_dpi(15, dpi);
-    for face in ["BIZ UDゴシック", "Yu Gothic UI", "Segoe UI"] {
-        let mut lf = LOGFONTW {
-            lfHeight: height,
-            lfWeight: FW_NORMAL,
-            lfCharSet: DEFAULT_CHARSET,
-            lfOutPrecision: OUT_DEFAULT_PRECIS,
-            lfClipPrecision: CLIP_DEFAULT_PRECIS,
-            lfQuality: CLEARTYPE_QUALITY,
-            lfPitchAndFamily: DEFAULT_PITCH,
-            ..Default::default()
-        };
-        let max_chars = lf.lfFaceName.len() - 1;
-        for (dst, unit) in lf.lfFaceName[..max_chars]
-            .iter_mut()
-            .zip(face.encode_utf16())
-        {
-            *dst = unit;
-        }
-        let h_font = unsafe { CreateFontIndirectW(&raw const lf) };
-        if h_font != 0 {
-            return h_font;
-        }
-    }
-    0
+    let safe_dpi = if dpi == 0 { 96 } else { dpi } as i64;
+    let round = if px_at_96 >= 0 { 48 } else { -48 };
+    ((px_at_96 as i64 * safe_dpi + round) / 96) as i32
 }
 
 struct ClipboardGuard;
@@ -217,7 +211,10 @@ impl Drop for ShellItemGuard {
     }
 }
 
-pub(crate) fn pick_folder_dialog(hwnd_owner: HWND) -> Result<Option<String>, String> {
+pub(crate) fn pick_folder_dialog(
+    hwnd_owner: HWND,
+    initial_dir: Option<&str>,
+) -> Result<Option<String>, String> {
     let hr_init = unsafe { CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED) };
     let need_uninit = if hr_init >= 0 {
         true
@@ -253,6 +250,21 @@ pub(crate) fn pick_folder_dialog(hwnd_owner: HWND) -> Result<Option<String>, Str
         if hr_get >= 0 {
             let new_opts = opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
             ((*(*dialog.0).lpVtbl).SetOptions)(dialog.0.cast(), new_opts);
+        }
+        if let Some(dir) = initial_dir.and_then(resolve_workspace_path_input) {
+            let dir_w = to_wide(&dir);
+            let iid_item = IID_ISHELL_ITEM;
+            let mut raw_folder: *mut std::ffi::c_void = null_mut();
+            let hr_item = SHCreateItemFromParsingName(
+                dir_w.as_ptr(),
+                null_mut(),
+                &raw const iid_item,
+                &raw mut raw_folder,
+            );
+            if hr_item >= 0 && !raw_folder.is_null() {
+                let folder_item = ShellItemGuard(raw_folder.cast::<IShellItem>());
+                let _ = ((*(*dialog.0).lpVtbl).SetFolder)(dialog.0.cast(), folder_item.0);
+            }
         }
         let title = to_wide("ワークスペースのフォルダを選択");
         ((*(*dialog.0).lpVtbl).SetTitle)(dialog.0.cast(), title.as_ptr());

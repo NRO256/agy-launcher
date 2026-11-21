@@ -90,33 +90,138 @@ fn translate_window_label(raw: &str) -> String {
     }
 }
 
-/// JSON オブジェクト内から指定キーの文字列値を簡易抽出する（外部クレート非依存）。
+/// JSON オブジェクト内からトップレベル指定キーの文字列値を抽出する（外部クレート非依存）。
 fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let mut search_from = 0;
-    while let Some(rel_idx) = json[search_from..].find(&needle) {
-        let key_start = search_from + rel_idx;
-        let after_key = &json[key_start + needle.len()..];
-        let trimmed = after_key.trim_start();
-        if let Some(after_colon) = trimmed.strip_prefix(':') {
-            let val_part = after_colon.trim_start();
-            if let Some(rest) = val_part.strip_prefix('"') {
-                return decode_json_string(rest);
-            }
+    let obj_start = json.find('{')?;
+    let bytes = json.as_bytes();
+    let mut pos = obj_start + 1;
+
+    while pos < bytes.len() {
+        pos = skip_ws_and_commas(bytes, pos);
+        if pos >= bytes.len() || bytes[pos] == b'}' {
+            break;
         }
-        search_from = key_start + needle.len();
+        if bytes[pos] != b'"' {
+            // 不正または予期しないトークン時は安全に抜ける
+            break;
+        }
+
+        let (parsed_key, after_key) = decode_json_string_with_len(&json[pos + 1..])?;
+        pos = pos + 1 + after_key;
+        pos = skip_ws(bytes, pos);
+        if pos >= bytes.len() || bytes[pos] != b':' {
+            break;
+        }
+        pos += 1;
+        pos = skip_ws(bytes, pos);
+        if pos >= bytes.len() {
+            break;
+        }
+
+        if parsed_key == key {
+            if bytes[pos] == b'"' {
+                let (val, _) = decode_json_string_with_len(&json[pos + 1..])?;
+                return Some(val);
+            }
+            return None;
+        }
+
+        pos = skip_json_value(bytes, pos)?;
     }
     None
 }
 
-fn decode_json_string(input: &str) -> Option<String> {
+fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    pos
+}
+
+fn skip_ws_and_commas(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b',') {
+        pos += 1;
+    }
+    pos
+}
+
+fn skip_json_string(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    if bytes.get(pos) != Some(&b'"') {
+        return None;
+    }
+    pos += 1;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'"' => return Some(pos + 1),
+            b'\\' => {
+                pos += 1;
+                if pos >= bytes.len() {
+                    return None;
+                }
+                pos += 1;
+            }
+            _ => pos += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_value(bytes: &[u8], pos: usize) -> Option<usize> {
+    let first = *bytes.get(pos)?;
+    if first == b'"' {
+        return skip_json_string(bytes, pos);
+    }
+    if first == b'{' || first == b'[' {
+        let mut depth = 0usize;
+        let mut i = pos;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => {
+                    i = skip_json_string(bytes, i)?;
+                }
+                b'{' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        return None;
+    }
+    let mut i = pos;
+    while i < bytes.len()
+        && !matches!(bytes[i], b',' | b'}' | b']')
+        && !bytes[i].is_ascii_whitespace()
+    {
+        i += 1;
+    }
+    Some(i)
+}
+
+fn parse_hex4(chars: &mut std::str::Chars<'_>) -> Option<u32> {
+    let mut code: u32 = 0;
+    for _ in 0..4 {
+        let digit = chars.next()?.to_digit(16)?;
+        code = (code << 4) | digit;
+    }
+    Some(code)
+}
+
+fn decode_json_string_with_len(input: &str) -> Option<(String, usize)> {
     let mut out = String::new();
-    let mut chars = input.chars();
-    while let Some(c) = chars.next() {
+    let mut iter = input.char_indices().peekable();
+    while let Some((idx, c)) = iter.next() {
         match c {
-            '"' => return Some(out),
+            '"' => return Some((out, idx + 1)),
             '\\' => {
-                let esc = chars.next()?;
+                let (_, esc) = iter.next()?;
                 match esc {
                     '"' => out.push('"'),
                     '\\' => out.push('\\'),
@@ -127,19 +232,35 @@ fn decode_json_string(input: &str) -> Option<String> {
                     'b' => out.push('\u{0008}'),
                     'f' => out.push('\u{000C}'),
                     'u' => {
-                        let mut code: u32 = 0;
-                        let mut valid = true;
-                        for _ in 0..4 {
-                            match chars.next().and_then(|d| d.to_digit(16)) {
-                                Some(digit) => code = (code << 4) | digit,
-                                None => {
-                                    valid = false;
-                                    break;
-                                }
+                        let start_rest = idx + 2;
+                        let mut hex_chars = input[start_rest..].chars();
+                        if let Some(code) = parse_hex4(&mut hex_chars) {
+                            // 4文字分のイテレータを進める
+                            for _ in 0..4 {
+                                iter.next();
                             }
-                        }
-                        if valid && let Some(ch) = char::from_u32(code) {
-                            out.push(ch);
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                let after_hi = start_rest + 4;
+                                if let Some(rest_after_u) = input[after_hi..].strip_prefix("\\u") {
+                                    let mut low_chars = rest_after_u.chars();
+                                    if let Some(low) = parse_hex4(&mut low_chars)
+                                        && (0xDC00..=0xDFFF).contains(&low)
+                                    {
+                                        for _ in 0..6 {
+                                            iter.next();
+                                        }
+                                        let combined =
+                                            0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                        if let Some(ch) = char::from_u32(combined) {
+                                            out.push(ch);
+                                        }
+                                        continue;
+                                    }
+                                }
+                                out.push('\u{FFFD}');
+                            } else if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            }
                         }
                     }
                     other => out.push(other),
@@ -151,14 +272,40 @@ fn decode_json_string(input: &str) -> Option<String> {
     None
 }
 
-/// UTC ISO8601 形式（先頭16文字 `"YYYY-MM-DDTHH:MM"`）を日本標準時（UTC+9）の短い表記に変換する。
-pub fn format_reset_jst_short(reset_utc: &str) -> Option<String> {
-    let trimmed = reset_utc.trim();
+fn parse_tz_offset_minutes(tz: &str) -> Option<i32> {
+    if tz.eq_ignore_ascii_case("Z") {
+        return Some(0);
+    }
+    let bytes = tz.as_bytes();
+    let sign = match *bytes.first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let rest = &tz[1..];
+    let (hh_str, mm_str) = if rest.len() == 5 && rest.as_bytes()[2] == b':' {
+        (&rest[0..2], &rest[3..5])
+    } else if rest.len() == 4 {
+        (&rest[0..2], &rest[2..4])
+    } else {
+        return None;
+    };
+    let hh: i32 = hh_str.parse().ok()?;
+    let mm: i32 = mm_str.parse().ok()?;
+    if !(0..=23).contains(&hh) || !(0..=59).contains(&mm) {
+        return None;
+    }
+    Some(sign * (hh * 60 + mm))
+}
+
+/// ISO8601 日時文字列（UTC や `+HH:MM` / `-HH:MM` 等）を日本標準時（UTC+9）の短い表記に変換する。
+pub fn format_reset_jst_short(reset_iso: &str) -> Option<String> {
+    let trimmed = reset_iso.trim();
     let bytes = trimmed.as_bytes();
-    if bytes.len() < 16
+    if bytes.len() < 17
         || bytes[4] != b'-'
         || bytes[7] != b'-'
-        || bytes[10] != b'T'
+        || !matches!(bytes[10], b'T' | b't')
         || bytes[13] != b':'
     {
         return None;
@@ -167,7 +314,7 @@ pub fn format_reset_jst_short(reset_utc: &str) -> Option<String> {
     let mut year: u32 = trimmed.get(0..4)?.parse().ok()?;
     let mut month: u32 = trimmed.get(5..7)?.parse().ok()?;
     let mut day: u32 = trimmed.get(8..10)?.parse().ok()?;
-    let mut hour: u32 = trimmed.get(11..13)?.parse().ok()?;
+    let hour: u32 = trimmed.get(11..13)?.parse().ok()?;
     let minute: u32 = trimmed.get(14..16)?.parse().ok()?;
 
     let max_day = days_in_month(year, month);
@@ -175,11 +322,34 @@ pub fn format_reset_jst_short(reset_utc: &str) -> Option<String> {
         return None;
     }
 
-    hour += 9;
-    if hour >= 24 {
-        hour -= 24;
+    let mut rest = &trimmed[16..];
+    if let Some(after_colon) = rest.strip_prefix(':') {
+        let sec_str = after_colon.get(0..2)?;
+        let sec: u32 = sec_str.parse().ok()?;
+        if sec > 60 {
+            return None;
+        }
+        rest = &after_colon[2..];
+        if let Some(after_dot) = rest.strip_prefix('.') {
+            let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if frac_len == 0 {
+                return None;
+            }
+            rest = &after_dot[frac_len..];
+        }
+    }
+
+    let offset_mins = parse_tz_offset_minutes(rest)?;
+    let delta_mins = 9 * 60 - offset_mins;
+    let total_mins = (hour as i32) * 60 + (minute as i32) + delta_mins;
+    let mut day_shift = total_mins.div_euclid(1440);
+    let new_total = total_mins.rem_euclid(1440);
+    let new_hour = (new_total / 60) as u32;
+    let new_minute = (new_total % 60) as u32;
+
+    while day_shift > 0 {
         day += 1;
-        if day > max_day {
+        if day > days_in_month(year, month) {
             day = 1;
             month += 1;
             if month > 12 {
@@ -187,10 +357,26 @@ pub fn format_reset_jst_short(reset_utc: &str) -> Option<String> {
                 year += 1;
             }
         }
+        day_shift -= 1;
     }
-    let _ = year;
+    while day_shift < 0 {
+        if day > 1 {
+            day -= 1;
+        } else {
+            if month == 1 {
+                month = 12;
+                year = year.saturating_sub(1);
+            } else {
+                month -= 1;
+            }
+            day = days_in_month(year, month);
+        }
+        day_shift += 1;
+    }
 
-    Some(format!("{month:02}/{day:02} {hour:02}:{minute:02}リセット"))
+    Some(format!(
+        "{month:02}/{day:02} {new_hour:02}:{new_minute:02}リセット"
+    ))
 }
 
 fn days_in_month(year: u32, month: u32) -> u32 {
@@ -223,9 +409,96 @@ pub fn infer_quota_group(base_id: &str, base_name: &str) -> &'static str {
     }
 }
 
-/// 選択中モデルに対応するクォータ表示文字列を組み立てる。
-pub fn format_quota_for_model(report: &QuotaReport, base_id: &str, base_name: &str) -> String {
-    let target_group = infer_quota_group(base_id, base_name);
+fn extract_group_identifiers(group_name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in group_name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out.into_iter()
+        .filter(|t| {
+            !matches!(
+                t.as_str(),
+                "gemini" | "models" | "model" | "and" | "the" | "for"
+            ) && !t.chars().all(|c| c.is_ascii_digit())
+        })
+        .collect()
+}
+
+fn resolve_quota_group<'a>(report: &'a QuotaReport, base_id: &str, base_name: &str) -> &'a str {
+    let mut unique_groups: Vec<&'a str> = Vec::new();
+    for b in &report.buckets {
+        if !unique_groups
+            .iter()
+            .any(|g| g.eq_ignore_ascii_case(&b.group_name))
+        {
+            unique_groups.push(&b.group_name);
+        }
+    }
+
+    // 1. 固有グループ優先照合（claude/gpt 以外の識別子トークンがすべてモデル名/IDに含まれるか）
+    let mut best_specific: Option<(&'a str, usize)> = None;
+    for &grp in &unique_groups {
+        let ids = extract_group_identifiers(grp);
+        if ids.is_empty() || ids.iter().any(|t| t == "claude" || t == "gpt") {
+            continue;
+        }
+        if ids.iter().all(|t| {
+            contains_ascii_ignore_case(base_name, t) || contains_ascii_ignore_case(base_id, t)
+        }) && best_specific.is_none_or(|(_, best_len)| ids.len() > best_len)
+        {
+            best_specific = Some((grp, ids.len()));
+        }
+    }
+    if let Some((grp, _)) = best_specific {
+        return grp;
+    }
+
+    // 2. Claude / GPT 系モデル照合
+    let is_claude_or_gpt = contains_ascii_ignore_case(base_id, "claude")
+        || contains_ascii_ignore_case(base_id, "gpt")
+        || contains_ascii_ignore_case(base_name, "claude")
+        || contains_ascii_ignore_case(base_name, "gpt");
+    if is_claude_or_gpt
+        && let Some(&grp) = unique_groups.iter().find(|&&g| {
+            contains_ascii_ignore_case(g, "claude") || contains_ascii_ignore_case(g, "gpt")
+        })
+    {
+        return grp;
+    }
+
+    // 3. 汎用グループ照合
+    let fallback_name = infer_quota_group(base_id, base_name);
+    if let Some(&grp) = unique_groups
+        .iter()
+        .find(|&&g| g.eq_ignore_ascii_case(fallback_name))
+    {
+        return grp;
+    }
+    if !is_claude_or_gpt
+        && let Some(&grp) = unique_groups.iter().find(|&&g| {
+            contains_ascii_ignore_case(g, "gemini") && extract_group_identifiers(g).is_empty()
+        })
+    {
+        return grp;
+    }
+
+    fallback_name
+}
+
+fn matched_buckets_for_model<'a>(
+    report: &'a QuotaReport,
+    base_id: &str,
+    base_name: &str,
+) -> (&'a str, Vec<&'a QuotaBucket>) {
+    let target_group = resolve_quota_group(report, base_id, base_name);
     let mut matched: Vec<&QuotaBucket> = report
         .buckets
         .iter()
@@ -238,6 +511,33 @@ pub fn format_quota_for_model(report: &QuotaReport, base_id: &str, base_name: &s
         "週間" => 1,
         _ => 2,
     });
+    (target_group, matched)
+}
+
+/// 選択中モデルに対応するバケットのうち最小の残量（%）を返す。
+pub fn min_remaining_pct_for_model(
+    report: &QuotaReport,
+    base_id: &str,
+    base_name: &str,
+) -> Option<u32> {
+    let (_, matched) = matched_buckets_for_model(report, base_id, base_name);
+    matched
+        .into_iter()
+        .filter_map(|b| {
+            let s = b.remaining_pct.trim().trim_end_matches('%').trim();
+            let v: f64 = s.parse().ok()?;
+            if v.is_finite() && v >= 0.0 {
+                Some(v.round() as u32)
+            } else {
+                None
+            }
+        })
+        .min()
+}
+
+/// 選択中モデルに対応するクォータ表示文字列を組み立てる。
+pub fn format_quota_for_model(report: &QuotaReport, base_id: &str, base_name: &str) -> String {
+    let (target_group, matched) = matched_buckets_for_model(report, base_id, base_name);
 
     if matched.is_empty() {
         return format!("対象グループ（{target_group}）の残量情報が見つかりません");
@@ -341,5 +641,80 @@ mod tests {
     fn rejects_failed_status() {
         let err_json = r#"{"status":"ERROR","response":""}"#;
         assert!(parse_usage_json(err_json, 0).is_err());
+    }
+
+    #[test]
+    fn extracts_top_level_json_ignoring_nested_noise_and_surrogate_pairs() {
+        let noisy = r#"{
+            "meta": {
+                "status": "ERROR",
+                "response": "fake\tFive Hour\t0%\t2026-01-01T00:00:00Z"
+            },
+            "note": "\"status\":\"ERROR\"",
+            "status": "SUCCESS",
+            "response": "Gemini Models\tFive Hour\t75%\t2026-11-21T00:00:00Z\t\uD83D\uDE80"
+        }"#;
+        let report = parse_usage_json(noisy, 0).expect("should parse top-level");
+        assert_eq!(report.buckets.len(), 1);
+        assert_eq!(report.buckets[0].remaining_pct, "75%");
+
+        let (decoded, _) = decode_json_string_with_len(r#"\uD83D\uDE80""#).expect("surrogate");
+        assert_eq!(decoded, "🚀");
+    }
+
+    #[test]
+    fn converts_various_timezone_offsets_to_jst() {
+        assert_eq!(
+            format_reset_jst_short("2026-11-21T10:30:00+00:00").as_deref(),
+            Some("11/21 19:30リセット")
+        );
+        assert_eq!(
+            format_reset_jst_short("2026-11-21T10:30:00+09:00").as_deref(),
+            Some("11/21 10:30リセット")
+        );
+        // -05:00 -> JST は +14時間 (11/21 20:00 -> 11/22 10:00)
+        assert_eq!(
+            format_reset_jst_short("2026-11-21T20:00:00.123-05:00").as_deref(),
+            Some("11/22 10:00リセット")
+        );
+        // +14:00 -> JST は -5時間 (2026-01-01 02:00 -> 2025-12-31 21:00)
+        assert_eq!(
+            format_reset_jst_short("2026-01-01T02:00:00+1400").as_deref(),
+            Some("12/31 21:00リセット")
+        );
+        assert_eq!(format_reset_jst_short("2026-11-21T10:30:00"), None);
+        assert_eq!(format_reset_jst_short("2026-11-21T10:30:00Zextra"), None);
+    }
+
+    #[test]
+    fn dynamically_matches_unknown_specific_group_and_min_pct() {
+        let report = QuotaReport {
+            buckets: vec![
+                QuotaBucket {
+                    group_name: "Gemini Models".to_string(),
+                    window_label: "5時間".to_string(),
+                    remaining_pct: "80%".to_string(),
+                    reset_utc: String::new(),
+                },
+                QuotaBucket {
+                    group_name: "Gemini 4 Neon".to_string(),
+                    window_label: "週間".to_string(),
+                    remaining_pct: "18%".to_string(),
+                    reset_utc: String::new(),
+                },
+            ],
+            fetched_at_unix: 0,
+        };
+
+        let txt = format_quota_for_model(&report, "gemini-4-neon-high", "Orchestrator (Neon)");
+        assert_eq!(txt, "週間残り: 18%（Gemini 4 Neon）");
+        assert_eq!(
+            min_remaining_pct_for_model(&report, "gemini-4-neon-high", "Orchestrator (Neon)"),
+            Some(18)
+        );
+        assert_eq!(
+            min_remaining_pct_for_model(&report, "gemini-4-hydrogen-low", "Gemini 4 Hydrogen"),
+            Some(80)
+        );
     }
 }

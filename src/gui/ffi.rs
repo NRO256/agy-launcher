@@ -10,6 +10,8 @@ pub(crate) type HICON = isize;
 pub(crate) type HCURSOR = isize;
 pub(crate) type HBRUSH = isize;
 pub(crate) type HMENU = isize;
+pub(crate) type HDC = isize;
+pub(crate) type HMONITOR = isize;
 pub(crate) type WPARAM = usize;
 pub(crate) type LPARAM = isize;
 pub(crate) type LRESULT = isize;
@@ -40,6 +42,13 @@ pub(crate) const IID_IFILE_OPEN_DIALOG: GUID = GUID {
     data4: [0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32, 0xd9, 0x60],
 };
 
+pub(crate) const IID_ISHELL_ITEM: GUID = GUID {
+    data1: 0x4382_6D1E,
+    data2: 0xE718,
+    data3: 0x42EE,
+    data4: [0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE],
+};
+
 pub(crate) const CLSCTX_INPROC_SERVER: DWORD = 1;
 pub(crate) const COINIT_APARTMENTTHREADED: DWORD = 0x2;
 pub(crate) const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
@@ -54,7 +63,9 @@ pub(crate) const HRESULT_CANCELLED: i32 = 0x8007_04C7_u32 as i32;
 pub(crate) const WS_OVERLAPPED: DWORD = 0x0000_0000;
 pub(crate) const WS_CAPTION: DWORD = 0x00C0_0000;
 pub(crate) const WS_SYSMENU: DWORD = 0x0008_0000;
+pub(crate) const WS_THICKFRAME: DWORD = 0x0004_0000;
 pub(crate) const WS_MINIMIZEBOX: DWORD = 0x0002_0000;
+pub(crate) const WS_MAXIMIZEBOX: DWORD = 0x0001_0000;
 pub(crate) const WS_CLIPCHILDREN: DWORD = 0x0200_0000;
 pub(crate) const WS_CHILD: DWORD = 0x4000_0000;
 pub(crate) const WS_VISIBLE: DWORD = 0x1000_0000;
@@ -69,6 +80,7 @@ pub(crate) const SW_RESTORE: i32 = 9;
 
 // Control styles
 pub(crate) const SS_LEFT: DWORD = 0x0000;
+pub(crate) const SS_CENTERIMAGE: DWORD = 0x0200;
 
 pub(crate) const BS_PUSHBUTTON: DWORD = 0x0000;
 pub(crate) const BS_DEFPUSHBUTTON: DWORD = 0x0001;
@@ -82,7 +94,9 @@ pub(crate) const BST_CHECKED: WPARAM = 1;
 
 pub(crate) const ES_AUTOHSCROLL: DWORD = 0x0080;
 pub(crate) const ES_READONLY: DWORD = 0x0800;
+pub(crate) const EM_SETSEL: UINT = 0x00B1;
 pub(crate) const EM_SETLIMITTEXT: UINT = 0x00C5;
+pub(crate) const EM_SETCUEBANNER: UINT = 0x1501;
 
 pub(crate) const CBS_DROPDOWN: DWORD = 0x0002;
 pub(crate) const CBS_DROPDOWNLIST: DWORD = 0x0003;
@@ -90,6 +104,8 @@ pub(crate) const CBS_AUTOHSCROLL: DWORD = 0x0040;
 
 pub(crate) const CB_RESETCONTENT: UINT = 0x014B;
 pub(crate) const CB_ADDSTRING: UINT = 0x0143;
+pub(crate) const CB_GETLBTEXT: UINT = 0x0148;
+pub(crate) const CB_GETLBTEXTLEN: UINT = 0x0149;
 pub(crate) const CB_SETCURSEL: UINT = 0x014E;
 pub(crate) const CB_GETCURSEL: UINT = 0x0147;
 pub(crate) const CB_SHOWDROPDOWN: UINT = 0x014F;
@@ -99,24 +115,44 @@ pub(crate) const CB_ERR: isize = -1;
 pub(crate) const CBN_SELCHANGE: u16 = 1;
 pub(crate) const CBN_EDITCHANGE: u16 = 5;
 pub(crate) const CBN_CLOSEUP: u16 = 8;
+pub(crate) const CBN_SELENDCANCEL: u16 = 10;
 pub(crate) const BN_CLICKED: u16 = 0;
 
 // Messages
 pub(crate) const WM_CREATE: UINT = 0x0001;
 pub(crate) const WM_DESTROY: UINT = 0x0002;
+pub(crate) const WM_SIZE: UINT = 0x0005;
 pub(crate) const WM_SETTEXT: UINT = 0x000C;
 pub(crate) const WM_GETTEXT: UINT = 0x000D;
 pub(crate) const WM_GETTEXTLENGTH: UINT = 0x000E;
 pub(crate) const WM_CLOSE: UINT = 0x0010;
+pub(crate) const WM_GETMINMAXINFO: UINT = 0x0024;
 pub(crate) const WM_SETFONT: UINT = 0x0030;
+pub(crate) const WM_COPYDATA: UINT = 0x004A;
 pub(crate) const WM_KEYDOWN: UINT = 0x0100;
 pub(crate) const WM_COMMAND: UINT = 0x0111;
+pub(crate) const WM_CTLCOLORSTATIC: UINT = 0x0138;
 pub(crate) const WM_DPICHANGED: UINT = 0x02E0;
 pub(crate) const WM_DROPFILES: UINT = 0x0233;
 pub(crate) const WM_APP: UINT = 0x8000;
+pub(crate) const DM_GETDEFID: UINT = 0x0400;
+pub(crate) const DC_HASDEFID: LRESULT = 0x534B;
+
+pub(crate) const SIZE_MINIMIZED: WPARAM = 1;
 
 pub(crate) const VK_RETURN: usize = 0x0D;
+pub(crate) const VK_SHIFT: i32 = 0x10;
+pub(crate) const VK_CONTROL: i32 = 0x11;
+pub(crate) const VK_MENU: i32 = 0x12;
 pub(crate) const VK_ESCAPE: usize = 0x1B;
+pub(crate) const VK_A: usize = 0x41;
+pub(crate) const VK_F5: usize = 0x74;
+
+// System / Accessibility / Theme
+pub(crate) const SPI_GETHIGHCONTRAST: UINT = 0x0042;
+pub(crate) const HCF_HIGHCONTRASTON: DWORD = 0x0000_0001;
+pub(crate) const MONITOR_DEFAULTTONEAREST: DWORD = 0x0000_0002;
+pub(crate) const TRANSPARENT: i32 = 1;
 
 // MessageBox
 pub(crate) const MB_OK: UINT = 0x0000_0000;
@@ -173,6 +209,59 @@ pub(crate) struct RECT {
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct MINMAXINFO {
+    pub ptReserved: POINT,
+    pub ptMaxSize: POINT,
+    pub ptMaxPosition: POINT,
+    pub ptMinTrackSize: POINT,
+    pub ptMaxTrackSize: POINT,
+}
+
+#[repr(C)]
+pub(crate) struct COPYDATASTRUCT {
+    pub dwData: usize,
+    pub cbData: DWORD,
+    pub lpData: *mut std::ffi::c_void,
+}
+
+#[repr(C)]
+pub(crate) struct HIGHCONTRASTW {
+    pub cbSize: UINT,
+    pub dwFlags: DWORD,
+    pub lpszDefaultScheme: *mut u16,
+}
+
+impl Default for HIGHCONTRASTW {
+    fn default() -> Self {
+        Self {
+            cbSize: std::mem::size_of::<Self>() as UINT,
+            dwFlags: 0,
+            lpszDefaultScheme: null_mut(),
+        }
+    }
+}
+
+#[repr(C)]
+pub(crate) struct MONITORINFO {
+    pub cbSize: DWORD,
+    pub rcMonitor: RECT,
+    pub rcWork: RECT,
+    pub dwFlags: DWORD,
+}
+
+impl Default for MONITORINFO {
+    fn default() -> Self {
+        Self {
+            cbSize: std::mem::size_of::<Self>() as DWORD,
+            rcMonitor: RECT::default(),
+            rcWork: RECT::default(),
+            dwFlags: 0,
+        }
+    }
 }
 
 #[repr(C)]
@@ -329,7 +418,8 @@ pub(crate) struct IFileOpenDialogVtbl {
     pub SetOptions: unsafe extern "system" fn(this: *mut std::ffi::c_void, fos: DWORD) -> i32,
     pub GetOptions: unsafe extern "system" fn(this: *mut std::ffi::c_void, pfos: *mut DWORD) -> i32,
     pub SetDefaultFolder: *const std::ffi::c_void,
-    pub SetFolder: *const std::ffi::c_void,
+    pub SetFolder:
+        unsafe extern "system" fn(this: *mut std::ffi::c_void, psi: *mut IShellItem) -> i32,
     pub GetFolder: *const std::ffi::c_void,
     pub GetCurrentSelection: *const std::ffi::c_void,
     pub SetFileName: *const std::ffi::c_void,
@@ -415,6 +505,8 @@ unsafe extern "system" {
     pub(crate) fn GetClientRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
     pub(crate) fn SetFocus(hwnd: HWND) -> HWND;
     pub(crate) fn GetFocus() -> HWND;
+    pub(crate) fn GetKeyState(nVirtKey: i32) -> i16;
+    pub(crate) fn InvalidateRect(hwnd: HWND, lpRect: *const RECT, bErase: BOOL) -> BOOL;
     pub(crate) fn GetComboBoxInfo(hwndCombo: HWND, pcbi: *mut COMBOBOXINFO) -> BOOL;
     pub(crate) fn MessageBoxW(
         hwnd: HWND,
@@ -424,7 +516,19 @@ unsafe extern "system" {
     ) -> i32;
     pub(crate) fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
     pub(crate) fn LoadIconW(hInstance: HINSTANCE, lpIconName: *const u16) -> HICON;
+    pub(crate) fn DestroyIcon(hIcon: HICON) -> BOOL;
     pub(crate) fn GetSysColorBrush(nIndex: i32) -> HBRUSH;
+    pub(crate) fn GetDC(hWnd: HWND) -> HDC;
+    pub(crate) fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;
+    pub(crate) fn GetCursorPos(lpPoint: *mut POINT) -> BOOL;
+    pub(crate) fn MonitorFromPoint(pt: POINT, dwFlags: DWORD) -> HMONITOR;
+    pub(crate) fn GetMonitorInfoW(hMonitor: HMONITOR, lpmi: *mut MONITORINFO) -> BOOL;
+    pub(crate) fn SystemParametersInfoW(
+        uiAction: UINT,
+        uiParam: UINT,
+        pvParam: *mut std::ffi::c_void,
+        fWinIni: UINT,
+    ) -> BOOL;
     pub(crate) fn GetDpiForWindow(hwnd: HWND) -> UINT;
     pub(crate) fn GetDpiForSystem() -> UINT;
     pub(crate) fn SetProcessDpiAwarenessContext(value: isize) -> BOOL;
@@ -444,6 +548,7 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     pub(crate) fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
+    pub(crate) fn GetSystemDirectoryW(lpBuffer: *mut u16, uSize: UINT) -> UINT;
     pub(crate) fn CloseHandle(hObject: HANDLE) -> BOOL;
     pub(crate) fn GetLastError() -> DWORD;
     pub(crate) fn GlobalAlloc(uFlags: UINT, dwBytes: usize) -> HANDLE;
@@ -478,6 +583,22 @@ unsafe extern "system" {
 #[link(name = "gdi32")]
 unsafe extern "system" {
     pub(crate) fn CreateFontIndirectW(lplf: *const LOGFONTW) -> HFONT;
+    pub(crate) fn EnumFontFamiliesExW(
+        hdc: HDC,
+        lpLogfont: *const LOGFONTW,
+        lpProc: unsafe extern "system" fn(
+            *const LOGFONTW,
+            *const std::ffi::c_void,
+            DWORD,
+            LPARAM,
+        ) -> i32,
+        lParam: LPARAM,
+        dwFlags: DWORD,
+    ) -> i32;
+    pub(crate) fn CreateSolidBrush(color: DWORD) -> HBRUSH;
+    pub(crate) fn SetTextColor(hdc: HDC, color: DWORD) -> DWORD;
+    pub(crate) fn SetBkColor(hdc: HDC, color: DWORD) -> DWORD;
+    pub(crate) fn SetBkMode(hdc: HDC, mode: i32) -> i32;
     pub(crate) fn DeleteObject(ho: HANDLE) -> BOOL;
 }
 
@@ -505,4 +626,17 @@ unsafe extern "system" {
     pub(crate) fn DragAcceptFiles(hWnd: HWND, fAccept: BOOL);
     pub(crate) fn DragQueryFileW(hDrop: usize, iFile: UINT, lpszFile: *mut u16, cch: UINT) -> UINT;
     pub(crate) fn DragFinish(hDrop: usize);
+    pub(crate) fn ExtractIconExW(
+        lpszFile: *const u16,
+        nIconIndex: i32,
+        phiconLarge: *mut HICON,
+        phiconSmall: *mut HICON,
+        nIcons: UINT,
+    ) -> UINT;
+    pub(crate) fn SHCreateItemFromParsingName(
+        pszPath: *const u16,
+        pbc: *mut std::ffi::c_void,
+        riid: *const GUID,
+        ppv: *mut *mut std::ffi::c_void,
+    ) -> i32;
 }

@@ -1,12 +1,15 @@
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::command::validate_workspace_str;
 use crate::gui::ffi::MoveFileExW;
 use crate::gui::helpers::to_wide;
 
 const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
 const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
 const MAX_WORKSPACE_HISTORY: usize = 10;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AppConfig {
@@ -20,13 +23,12 @@ pub struct AppConfig {
 
 impl AppConfig {
     pub fn push_workspace(&mut self, path: &str) {
-        let trimmed = path.trim();
-        if trimmed.is_empty() {
+        let Ok(normalized) = validate_workspace_str(path) else {
             return;
-        }
+        };
         self.workspaces
-            .retain(|existing| !existing.eq_ignore_ascii_case(trimmed));
-        self.workspaces.insert(0, trimmed.to_string());
+            .retain(|existing| !existing.eq_ignore_ascii_case(normalized));
+        self.workspaces.insert(0, normalized.to_string());
         if self.workspaces.len() > MAX_WORKSPACE_HISTORY {
             self.workspaces.truncate(MAX_WORKSPACE_HISTORY);
         }
@@ -66,7 +68,8 @@ pub fn resolve_data_paths() -> DataPaths {
 
 fn is_dir_writable(dir: &Path) -> bool {
     let pid = std::process::id();
-    let probe = dir.join(format!(".agy_launcher_probe_{pid}.tmp"));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(".agy_launcher_probe_{pid}.{seq}.tmp"));
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -168,13 +171,16 @@ pub fn deserialize_ini(content: &str) -> AppConfig {
 
     indexed_ws.sort_by_key(|(idx, _)| *idx);
     for (_, ws) in indexed_ws {
+        let Ok(normalized) = validate_workspace_str(&ws) else {
+            continue;
+        };
         if !cfg
             .workspaces
             .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&ws))
+            .any(|existing| existing.eq_ignore_ascii_case(normalized))
             && cfg.workspaces.len() < MAX_WORKSPACE_HISTORY
         {
-            cfg.workspaces.push(ws);
+            cfg.workspaces.push(normalized.to_string());
         }
     }
     cfg
@@ -194,11 +200,12 @@ pub fn atomic_write_file(target: &Path, content: &str) -> Result<(), String> {
     }
 
     let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("data");
-    let tmp_path = target.with_file_name(format!(".{file_name}.{pid}.tmp"));
+    let tmp_path = target.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
 
     std::fs::write(&tmp_path, content.as_bytes())
         .map_err(|e| format!("一時ファイル書込失敗 ({}): {e}", tmp_path.display()))?;
@@ -256,5 +263,17 @@ mod tests {
         let text = serialize_ini(&cfg);
         let loaded = deserialize_ini(&text);
         assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn test_workspace_trailing_slash_dedup() {
+        let mut cfg = AppConfig::default();
+        cfg.push_workspace(r"C:\Work\proj\");
+        cfg.push_workspace(r#""C:\Work\proj""#);
+        assert_eq!(cfg.workspaces, vec![r"C:\Work\proj"]);
+
+        let ini = "workspace_0=C:\\Work\\alpha\\\nworkspace_1=C:\\Work\\alpha\n";
+        let loaded = deserialize_ini(ini);
+        assert_eq!(loaded.workspaces, vec![r"C:\Work\alpha"]);
     }
 }

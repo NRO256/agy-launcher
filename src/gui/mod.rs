@@ -1,47 +1,93 @@
 pub(crate) mod controls;
 pub(crate) mod ffi;
 pub(crate) mod helpers;
+pub(crate) mod theme;
 pub(crate) mod wndproc;
 
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
 use crate::app::AppState;
 use crate::catalog::load_catalog_from_cache;
 use crate::command::resolve_workspace_path_input;
 use crate::config::{load_config, resolve_data_paths};
 
-use controls::find_dropped_combo_for_focus;
+use controls::{
+    DEFAULT_CLIENT_H, DEFAULT_CLIENT_W, IDC_MODEL_REFRESH, find_dropped_combo_for_focus,
+    is_combo_dropped, is_ctrl_a_target,
+};
 use ffi::*;
 use helpers::{HandleGuard, scale_dpi, show_error_dialog, to_wide};
-use wndproc::{APP_STATE, get_handles_snapshot, wnd_proc};
+use theme::extract_app_icons;
+use wndproc::{APP_STATE, destroy_ui_resources, get_handles_snapshot, set_ui_icons, wnd_proc};
 
 const WINDOW_CLASS_NAME: &str = "AgyLauncherMainWindowClass";
 const WINDOW_TITLE: &str = "agy-launcher";
+pub(crate) const COPYDATA_SET_WORKSPACE: usize = 0x4147_5957;
 
-fn close_dropped_combo_if_focused() -> bool {
-    let Some(handles) = get_handles_snapshot() else {
-        return false;
-    };
-    let focus = unsafe { GetFocus() };
-    let Some(combo) = find_dropped_combo_for_focus(&handles, focus) else {
-        return false;
-    };
+pub(crate) const fn main_window_style() -> DWORD {
+    WS_OVERLAPPED
+        | WS_CAPTION
+        | WS_SYSMENU
+        | WS_THICKFRAME
+        | WS_MINIMIZEBOX
+        | WS_MAXIMIZEBOX
+        | WS_CLIPCHILDREN
+}
+
+fn is_key_down(vk: i32) -> bool {
+    unsafe { (GetKeyState(vk) as u16 & 0x8000) != 0 }
+}
+
+fn calc_centered_window_pos(win_w: i32, win_h: i32) -> (i32, i32) {
+    let mut pt = POINT::default();
     unsafe {
-        SendMessageW(combo, CB_SHOWDROPDOWN, 0, 0);
+        GetCursorPos(&raw mut pt);
     }
-    true
+    let h_mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    if h_mon != 0 {
+        let mut mi = MONITORINFO::default();
+        if unsafe { GetMonitorInfoW(h_mon, &raw mut mi) } != 0 {
+            let work = mi.rcWork;
+            let work_w = (work.right - work.left).max(0);
+            let work_h = (work.bottom - work.top).max(0);
+            let raw_x = work.left + (work_w - win_w) / 2;
+            let raw_y = work.top + (work_h - win_h) / 2;
+            let max_x = (work.right - win_w).max(work.left);
+            let max_y = (work.bottom - win_h).max(work.top);
+            return (raw_x.clamp(work.left, max_x), raw_y.clamp(work.top, max_y));
+        }
+    }
+    (CW_USEDEFAULT, CW_USEDEFAULT)
 }
 
 pub fn run_gui() -> Result<(), String> {
-    // 多重起動防止と既存ウィンドウの前面化
+    let initial_ws = std::env::args()
+        .skip(1)
+        .find(|a| !a.starts_with('-'))
+        .and_then(|a| resolve_workspace_path_input(&a));
+
+    // 多重起動防止と既存ウィンドウの前面化（引数があれば WM_COPYDATA で引き継ぐ）
     let mutex_name = to_wide("Local\\AgyLauncherGuiMutex");
     let h_mutex = unsafe { CreateMutexW(null_mut(), 0, mutex_name.as_ptr()) };
     let _mutex_guard = HandleGuard(h_mutex);
     if h_mutex != 0 && unsafe { GetLastError() == ERROR_ALREADY_EXISTS } {
         let cls = to_wide(WINDOW_CLASS_NAME);
-        let title = to_wide(WINDOW_TITLE);
-        let existing = unsafe { FindWindowW(cls.as_ptr(), title.as_ptr()) };
+        let existing = unsafe { FindWindowW(cls.as_ptr(), null()) };
         if existing != 0 {
+            if let Some(ref ws) = initial_ws {
+                let wide = to_wide(ws);
+                let bytes_len = wide.len().saturating_mul(std::mem::size_of::<u16>());
+                if let Ok(cb_data) = DWORD::try_from(bytes_len) {
+                    let cds = COPYDATASTRUCT {
+                        dwData: COPYDATA_SET_WORKSPACE,
+                        cbData: cb_data,
+                        lpData: wide.as_ptr().cast_mut().cast::<std::ffi::c_void>(),
+                    };
+                    unsafe {
+                        SendMessageW(existing, WM_COPYDATA, 0, (&raw const cds) as LPARAM);
+                    }
+                }
+            }
             unsafe {
                 if IsIconic(existing) != 0 {
                     ShowWindow(existing, SW_RESTORE);
@@ -63,12 +109,8 @@ pub fn run_gui() -> Result<(), String> {
 
     let data_paths = resolve_data_paths();
     let mut config = load_config(&data_paths.config_path);
-    if let Some(initial_ws) = std::env::args()
-        .skip(1)
-        .find(|a| !a.starts_with('-'))
-        .and_then(|a| resolve_workspace_path_input(&a))
-    {
-        config.push_workspace(&initial_ws);
+    if let Some(ws) = initial_ws {
+        config.push_workspace(&ws);
     }
     let catalog = load_catalog_from_cache(&data_paths.cache_path);
 
@@ -79,26 +121,31 @@ pub fn run_gui() -> Result<(), String> {
     let h_inst = unsafe { GetModuleHandleW(null_mut()) };
     let class_w = to_wide(WINDOW_CLASS_NAME);
     let title_w = to_wide(WINDOW_TITLE);
+    let icons = extract_app_icons();
+    let h_icon_large = icons.large;
+    let h_icon_small = icons.small;
+    set_ui_icons(icons);
 
     let wc = WNDCLASSEXW {
         lpfnWndProc: Some(wnd_proc),
         hInstance: h_inst,
-        hIcon: unsafe { LoadIconW(0, IDI_APPLICATION as *const u16) },
+        hIcon: h_icon_large,
         hCursor: unsafe { LoadCursorW(0, IDC_ARROW as *const u16) },
         hbrBackground: unsafe { GetSysColorBrush(COLOR_BTNFACE) },
         lpszClassName: class_w.as_ptr(),
-        hIconSm: unsafe { LoadIconW(0, IDI_APPLICATION as *const u16) },
+        hIconSm: h_icon_small,
         ..Default::default()
     };
 
     if unsafe { RegisterClassExW(&raw const wc) } == 0 {
+        destroy_ui_resources();
         return Err("ウィンドウクラスの登録に失敗しました。".to_string());
     }
 
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    let style = main_window_style();
     let sys_dpi = unsafe { GetDpiForSystem() };
-    let client_w = scale_dpi(620, sys_dpi);
-    let client_h = scale_dpi(575, sys_dpi);
+    let client_w = scale_dpi(DEFAULT_CLIENT_W, sys_dpi);
+    let client_h = scale_dpi(DEFAULT_CLIENT_H, sys_dpi);
     let mut win_rect = RECT {
         left: 0,
         top: 0,
@@ -108,6 +155,9 @@ pub fn run_gui() -> Result<(), String> {
     unsafe {
         AdjustWindowRectExForDpi(&raw mut win_rect, style, 0, 0, sys_dpi);
     }
+    let win_w = win_rect.right - win_rect.left;
+    let win_h = win_rect.bottom - win_rect.top;
+    let (win_x, win_y) = calc_centered_window_pos(win_w, win_h);
 
     let hwnd_main = unsafe {
         CreateWindowExW(
@@ -115,10 +165,10 @@ pub fn run_gui() -> Result<(), String> {
             class_w.as_ptr(),
             title_w.as_ptr(),
             style,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            win_rect.right - win_rect.left,
-            win_rect.bottom - win_rect.top,
+            win_x,
+            win_y,
+            win_w,
+            win_h,
             0,
             0,
             h_inst,
@@ -127,6 +177,7 @@ pub fn run_gui() -> Result<(), String> {
     };
 
     if hwnd_main == 0 {
+        destroy_ui_resources();
         return Err("メインウィンドウの作成に失敗しました。".to_string());
     }
 
@@ -148,14 +199,52 @@ pub fn run_gui() -> Result<(), String> {
             break;
         }
 
-        // コンボボックスのドロップダウン展開中の Enter / Esc は閉鎖のみ行い誤起動・誤終了を防ぐ
+        // コンボボックスのドロップダウン展開中の Enter / Esc は通常ディスパッチに任せ誤起動・誤終了を防ぐ
         if msg.message == WM_KEYDOWN && matches!(msg.wParam, VK_RETURN | VK_ESCAPE) {
-            if close_dropped_combo_if_focused() {
-                continue;
+            if let Some(handles) = get_handles_snapshot() {
+                let focus = unsafe { GetFocus() };
+                if let Some(combo) = find_dropped_combo_for_focus(&handles, focus) {
+                    unsafe {
+                        TranslateMessage(&raw const msg);
+                        DispatchMessageW(&raw const msg);
+                        if is_combo_dropped(combo) {
+                            SendMessageW(combo, CB_SHOWDROPDOWN, 0, 0);
+                        }
+                    }
+                    continue;
+                }
             }
             if msg.wParam == VK_ESCAPE {
                 unsafe {
                     PostMessageW(hwnd_main, WM_CLOSE, 0, 0);
+                }
+                continue;
+            }
+        }
+
+        if msg.message == WM_KEYDOWN
+            && msg.wParam == VK_F5
+            && !is_key_down(VK_CONTROL)
+            && !is_key_down(VK_MENU)
+            && !is_key_down(VK_SHIFT)
+        {
+            unsafe {
+                PostMessageW(hwnd_main, WM_COMMAND, IDC_MODEL_REFRESH, 0);
+            }
+            continue;
+        }
+
+        if msg.message == WM_KEYDOWN
+            && msg.wParam == VK_A
+            && is_key_down(VK_CONTROL)
+            && !is_key_down(VK_MENU)
+            && !is_key_down(VK_SHIFT)
+            && let Some(handles) = get_handles_snapshot()
+        {
+            let focus = unsafe { GetFocus() };
+            if is_ctrl_a_target(&handles, focus) {
+                unsafe {
+                    SendMessageW(focus, EM_SETSEL, 0, -1);
                 }
                 continue;
             }

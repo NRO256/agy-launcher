@@ -11,4 +11,5 @@ credentials.json
 *.pdb
 *.log
 *.bak
+x_post.txt
 

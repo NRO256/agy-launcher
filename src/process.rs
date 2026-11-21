@@ -29,6 +29,20 @@ pub const WM_APP_QUOTA_UPDATED: u32 = crate::gui::ffi::WM_APP + 2;
 
 static QUOTA_FETCHING: AtomicBool = AtomicBool::new(false);
 static LATEST_QUOTA_RESULT: Mutex<Option<Result<QuotaReport, String>>> = Mutex::new(None);
+static LATEST_REFRESH_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn truncate_first_line(raw: &str, max_chars: usize) -> String {
+    let first = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let mut out: String = first.chars().take(max_chars).collect();
+    if first.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
+}
 
 struct OwnedMutexGuard {
     handle: HANDLE,
@@ -121,12 +135,13 @@ pub fn run_command_with_timeout(
         .spawn()
         .map_err(|e| format!("{} の起動に失敗しました: {e}", exe.display()))?;
 
-    let _job = create_kill_on_close_job().inspect(|job| {
+    let job = create_kill_on_close_job();
+    if let Some(ref job) = job {
         let proc_handle = child.as_raw_handle() as HANDLE;
         unsafe {
             AssignProcessToJobObject(job.0, proc_handle);
         }
-    });
+    }
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -153,10 +168,13 @@ pub fn run_command_with_timeout(
         )
     };
     let status = match wait_res {
-        WAIT_OBJECT_0 => child
-            .wait()
-            .map_err(|e| format!("プロセス待機エラー: {e}"))?,
+        WAIT_OBJECT_0 => {
+            let st = child.wait().map_err(|e| format!("プロセス待機エラー: {e}"));
+            drop(job);
+            st?
+        }
         WAIT_TIMEOUT => {
+            drop(job);
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!(
@@ -166,6 +184,7 @@ pub fn run_command_with_timeout(
             ));
         }
         _ => {
+            drop(job);
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!(
@@ -203,30 +222,33 @@ pub fn run_command_with_timeout(
 
 pub fn execute_refresh_cache_worker(cache_path: &Path) -> Result<(), String> {
     let mutex_name = to_wide("Local\\AgyLauncherRefreshMutex");
-    let h_mutex = unsafe { CreateMutexW(std::ptr::null_mut(), 0, mutex_name.as_ptr()) };
+    let h_mutex = unsafe { CreateMutexW(std::ptr::null_mut(), 1, mutex_name.as_ptr()) };
     if h_mutex == 0 {
         return Err("更新排他ミューテックスの作成に失敗しました。".to_string());
     }
+    let already_exists = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
     let mut mutex_guard = OwnedMutexGuard {
         handle: h_mutex,
-        owned: false,
+        owned: !already_exists,
     };
 
-    let already_exists = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
     if already_exists {
-        // 先行ワーカーが完了するまで待機してから終了（二重取得を回避）
-        let wait_res = unsafe { WaitForSingleObject(h_mutex, REFRESH_TIMEOUT_MS as u32) };
-        if wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED {
-            mutex_guard.owned = true;
+        // 先行ワーカーが完了するまで待機（正常終了時は二重取得を回避、放棄時は引き継ぐ）
+        let wait_ms = (REFRESH_TIMEOUT_MS + 15_000).min(DWORD::MAX as u64) as DWORD;
+        let wait_res = unsafe { WaitForSingleObject(h_mutex, wait_ms) };
+        match wait_res {
+            WAIT_OBJECT_0 => {
+                mutex_guard.owned = true;
+                return Ok(());
+            }
+            WAIT_ABANDONED => {
+                mutex_guard.owned = true;
+            }
+            _ => {
+                return Err("先行のモデル更新処理がタイムアウトしました。".to_string());
+            }
         }
-        return Ok(());
     }
-
-    let wait_res = unsafe { WaitForSingleObject(h_mutex, 5_000) };
-    if wait_res != WAIT_OBJECT_0 && wait_res != WAIT_ABANDONED {
-        return Ok(());
-    }
-    mutex_guard.owned = true;
 
     let agy_exe = find_executable("agy.exe")
         .ok_or_else(|| "agy.exe が PATH 上に見つかりません。".to_string())?;
@@ -254,24 +276,54 @@ fn post_catalog_updated(hwnd: HWND, success: bool) {
     }
 }
 
+pub fn take_latest_refresh_error() -> Option<String> {
+    LATEST_REFRESH_ERROR
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+}
+
+fn set_latest_refresh_error(err: Option<String>) {
+    if let Ok(mut guard) = LATEST_REFRESH_ERROR.lock() {
+        *guard = err;
+    }
+}
+
 pub fn spawn_refresh_cache_and_watch(hwnd: HWND) {
+    set_latest_refresh_error(None);
     let Ok(exe_path) = std::env::current_exe() else {
-        return;
-    };
-    let Ok(mut child) = Command::new(&exe_path)
-        .arg("--refresh-cache")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-    else {
+        set_latest_refresh_error(Some("実行ファイルのパス取得に失敗しました".to_string()));
         post_catalog_updated(hwnd, false);
         return;
     };
+    let mut child = match Command::new(&exe_path)
+        .arg("--refresh-cache")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            set_latest_refresh_error(Some(truncate_first_line(&e.to_string(), 120)));
+            post_catalog_updated(hwnd, false);
+            return;
+        }
+    };
 
     std::thread::spawn(move || {
+        let mut err_buf = Vec::new();
+        if let Some(mut stderr_pipe) = child.stderr.take() {
+            let _ = stderr_pipe.read_to_end(&mut err_buf);
+        }
         let success = child.wait().is_ok_and(|st| st.success());
+        if !success {
+            let msg = truncate_first_line(&String::from_utf8_lossy(&err_buf), 120);
+            set_latest_refresh_error(if msg.is_empty() { None } else { Some(msg) });
+        } else {
+            set_latest_refresh_error(None);
+        }
         post_catalog_updated(hwnd, success);
     });
 }
@@ -286,14 +338,9 @@ pub fn launch_terminal(spec: &LaunchSpec) -> Result<(), String> {
 
     let agy_args = build_agy_args(spec)?;
     let has_semicolon = spec.workspace.contains(';');
-    let cd_in_script = if has_semicolon {
-        Some(spec.workspace.as_str())
-    } else {
-        None
-    };
 
     let agy_str = agy_exe.to_string_lossy();
-    let script = build_pwsh_script(&agy_str, &agy_args, cd_in_script);
+    let script = build_pwsh_script(&agy_str, &agy_args, Some(spec.workspace.as_str()));
     let encoded_cmd = encode_utf16le_base64(&script);
 
     if let Some(wt_exe) = find_executable("wt.exe") {

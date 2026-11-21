@@ -1,14 +1,17 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+use std::io::Write;
+
 use agy_launcher_lib::config::resolve_data_paths;
 use agy_launcher_lib::gui::{run_gui, show_fatal_error};
 use agy_launcher_lib::process::execute_refresh_cache_worker;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--refresh-cache") {
+    if args.get(1).is_some_and(|a| a == "--refresh-cache") {
         let paths = resolve_data_paths();
-        if execute_refresh_cache_worker(&paths.cache_path).is_err() {
+        if let Err(err) = execute_refresh_cache_worker(&paths.cache_path) {
+            let _ = writeln!(std::io::stderr(), "{err}");
             std::process::exit(1);
         }
         return;

@@ -3,13 +3,13 @@ use crate::command::{LaunchSpec, build_preview_command, validate_workspace_str};
 use crate::config::{AppConfig, DataPaths, atomic_write_file};
 use crate::gui::controls::ControlHandles;
 use crate::gui::ffi::HFONT;
-use crate::quota::{QuotaReport, format_quota_for_model};
+use crate::quota::{QuotaReport, format_quota_for_model, min_remaining_pct_for_model};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuotaState {
     Loading,
     Loaded(QuotaReport),
-    Failed,
+    Failed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,8 +30,11 @@ pub struct AppState {
     pub continue_session: bool,
     pub sandbox: bool,
     pub dangerously_skip_permissions: bool,
+    pub user_changed_model: bool,
+    pub initial_model_matched: bool,
     pub is_refreshing: bool,
     pub pending_catalog_reload: bool,
+    pub preview_has_error: bool,
     pub status_text: String,
     pub quota_state: QuotaState,
     pub handles: ControlHandles,
@@ -53,8 +56,11 @@ impl AppState {
             modes,
             selected_mode_idx: 0,
             dangerously_skip_permissions: false,
+            user_changed_model: false,
+            initial_model_matched: false,
             is_refreshing: false,
             pending_catalog_reload: false,
+            preview_has_error: false,
             status_text: String::new(),
             quota_state: QuotaState::Loading,
             handles: ControlHandles::default(),
@@ -63,6 +69,21 @@ impl AppState {
         state.apply_initial_selection();
         state.status_text = state.format_catalog_status();
         state
+    }
+
+    fn find_model_index(&self, model_key: &str) -> Option<usize> {
+        if model_key.is_empty() {
+            return None;
+        }
+        self.catalog.models.iter().position(|m| {
+            m.base_name.eq_ignore_ascii_case(model_key)
+                || m.base_id.eq_ignore_ascii_case(model_key)
+                || m.efforts.iter().any(|e| {
+                    e.variant_model_id
+                        .as_deref()
+                        .is_some_and(|vid| vid.eq_ignore_ascii_case(model_key))
+                })
+        })
     }
 
     fn find_effort_index(&self, effort_label: &str) -> usize {
@@ -88,15 +109,13 @@ impl AppState {
     }
 
     pub fn apply_initial_selection(&mut self) {
-        self.selected_model_idx = self
-            .catalog
-            .models
-            .iter()
-            .position(|m| {
-                m.base_name.eq_ignore_ascii_case(&self.config.last_model)
-                    || m.base_id.eq_ignore_ascii_case(&self.config.last_model)
-            })
-            .unwrap_or(0);
+        if let Some(idx) = self.find_model_index(&self.config.last_model) {
+            self.selected_model_idx = idx;
+            self.initial_model_matched = true;
+        } else {
+            self.selected_model_idx = 0;
+            self.initial_model_matched = false;
+        }
 
         self.selected_effort_idx = self.find_effort_index(&self.config.last_effort);
         self.selected_mode_idx = self.find_mode_index(&self.config.last_mode);
@@ -119,6 +138,7 @@ impl AppState {
         if new_idx >= self.catalog.models.len() {
             return;
         }
+        self.user_changed_model = true;
         let prev_integrated = self.current_model().is_some_and(|m| m.is_integrated_effort);
         let prev_effort_label = self
             .current_effort()
@@ -139,6 +159,10 @@ impl AppState {
             .current_model()
             .map(|m| m.base_name.clone())
             .unwrap_or_default();
+        let prev_model_id = self
+            .current_model()
+            .map(|m| m.base_id.clone())
+            .unwrap_or_default();
         let prev_effort_label = self
             .current_effort()
             .map(|e| e.label.clone())
@@ -151,14 +175,22 @@ impl AppState {
         self.modes = build_mode_items(&new_catalog.help_modes);
         self.catalog = new_catalog;
 
-        self.selected_model_idx = self
-            .catalog
-            .models
-            .iter()
-            .position(|m| m.base_name.eq_ignore_ascii_case(&prev_model_name))
-            .unwrap_or(0);
+        if !self.user_changed_model
+            && !self.initial_model_matched
+            && !self.config.last_model.is_empty()
+            && let Some(idx) = self.find_model_index(&self.config.last_model)
+        {
+            self.selected_model_idx = idx;
+            self.initial_model_matched = true;
+            self.selected_effort_idx = self.find_effort_index(&self.config.last_effort);
+        } else {
+            self.selected_model_idx = self
+                .find_model_index(&prev_model_name)
+                .or_else(|| self.find_model_index(&prev_model_id))
+                .unwrap_or(0);
+            self.selected_effort_idx = self.find_effort_index(&prev_effort_label);
+        }
 
-        self.selected_effort_idx = self.find_effort_index(&prev_effort_label);
         self.selected_mode_idx = self.find_mode_index(&prev_mode_val);
         self.status_text = self.format_catalog_status();
     }
@@ -190,16 +222,25 @@ impl AppState {
         })
     }
 
-    pub fn build_preview_text(&self, workspace_input: &str) -> String {
+    pub fn build_copy_command(&self, workspace_input: &str) -> Result<String, String> {
         let ws = if workspace_input.trim().is_empty() {
             "C:\\"
         } else {
-            workspace_input.trim()
+            workspace_input
         };
-        match self.build_launch_spec(ws) {
-            Ok(spec) => build_preview_command(&spec).unwrap_or_else(|e| format!("エラー: {e}")),
+        let spec = self.build_launch_spec(ws)?;
+        build_preview_command(&spec)
+    }
+
+    pub fn build_preview_text(&self, workspace_input: &str) -> String {
+        match self.build_copy_command(workspace_input) {
+            Ok(cmd) => cmd,
             Err(e) => format!("エラー: {e}"),
         }
+    }
+
+    pub fn has_preview_error(&self, workspace_input: &str) -> bool {
+        self.build_copy_command(workspace_input).is_err()
     }
 
     pub fn save_config(&mut self, current_workspace: &str) -> Result<(), String> {
@@ -251,11 +292,23 @@ impl AppState {
         self.format_status(&prefix)
     }
 
+    pub fn current_quota_min_pct(&self) -> Option<u32> {
+        let QuotaState::Loaded(report) = &self.quota_state else {
+            return None;
+        };
+        let m = self.current_model()?;
+        min_remaining_pct_for_model(report, &m.base_id, &m.base_name)
+    }
+
     pub fn format_current_quota_text(&self) -> String {
         match &self.quota_state {
             QuotaState::Loading => "残量を取得中...".to_string(),
-            QuotaState::Failed => {
-                "残量を取得できませんでした（「更新」で再取得できます）".to_string()
+            QuotaState::Failed(reason) => {
+                if reason.trim().is_empty() {
+                    "残量を取得できませんでした（「更新」で再取得できます）".to_string()
+                } else {
+                    format!("残量を取得できませんでした（{reason}）—「更新」で再取得できます")
+                }
             }
             QuotaState::Loaded(report) => match self.current_model() {
                 Some(m) => format_quota_for_model(report, &m.base_id, &m.base_name),
@@ -341,5 +394,57 @@ mod tests {
 
         state.reload_catalog(Catalog::fallback());
         assert!(state.status_text.ends_with(" / 設定先: AppData"));
+    }
+
+    #[test]
+    fn test_live_status_auto_restore_and_copy_error_guard() {
+        use crate::catalog::{CatalogSource, RawModelEntry, build_catalog};
+
+        let mut cfg = AppConfig {
+            last_model: "gemini-5-next-high".to_string(),
+            last_effort: "High".to_string(),
+            ..AppConfig::default()
+        };
+        cfg.push_workspace("C:\\Antigravity");
+
+        // 初期カタログに未収録 -> フォールバック選択
+        let mut state = AppState::new(cfg, Catalog::fallback(), test_paths());
+        assert!(!state.initial_model_matched);
+        assert_eq!(state.selected_model_idx, 0);
+
+        // Live カタログにリロードされたら未変更時に自動復元される
+        let live_cat = build_catalog(
+            &[
+                RawModelEntry {
+                    id: "gemini-4-hydrogen-low".to_string(),
+                    display_name: "Gemini 4 Hydrogen (Low)".to_string(),
+                },
+                RawModelEntry {
+                    id: "gemini-5-next-low".to_string(),
+                    display_name: "Gemini 5 Next (Low)".to_string(),
+                },
+                RawModelEntry {
+                    id: "gemini-5-next-high".to_string(),
+                    display_name: "Gemini 5 Next (High)".to_string(),
+                },
+            ],
+            vec!["low".to_string(), "high".to_string()],
+            vec!["plan".to_string()],
+            1_800_000_000,
+            CatalogSource::Live,
+        );
+        state.reload_catalog(live_cat);
+        assert!(state.initial_model_matched);
+        assert_eq!(state.selected_model_idx, 1);
+        assert_eq!(
+            state.current_effort().map(|e| e.label.as_str()),
+            Some("High")
+        );
+        assert!(state.status_text.contains("最新取得済み"));
+
+        // 改行等の不正パスではコピー用コマンドがエラーを返すこと
+        assert!(state.build_copy_command("C:\\bad\npath").is_err());
+        assert!(state.has_preview_error("C:\\bad\npath"));
+        assert!(state.build_copy_command("").is_ok());
     }
 }

@@ -165,7 +165,7 @@ pub fn parse_models_tsv(raw_output: &str) -> Vec<RawModelEntry> {
 }
 
 fn collect_unique_choices(line: &str, out: &mut Vec<String>) {
-    let Some(inner) = extract_last_parens(line) else {
+    let Some(inner) = extract_choices_parens(line) else {
         return;
     };
     for item in inner.split(['|', ',']) {
@@ -199,10 +199,33 @@ pub fn parse_help_choices(help_output: &str) -> (Vec<String>, Vec<String>) {
     (efforts, modes)
 }
 
-fn extract_last_parens(s: &str) -> Option<&str> {
-    let close = s.rfind(')')?;
-    let open = s[..close].rfind('(')?;
-    Some(&s[open + 1..close])
+fn is_default_annotation(inner: &str) -> bool {
+    let t = inner.trim();
+    t.eq_ignore_ascii_case("default")
+        || t.get(..8).is_some_and(|p| {
+            p.eq_ignore_ascii_case("default ") || p.eq_ignore_ascii_case("default:")
+        })
+}
+
+fn extract_choices_parens(s: &str) -> Option<&str> {
+    let mut end = s.len();
+    let mut fallback: Option<&str> = None;
+    while let Some(close) = s[..end].rfind(')') {
+        let Some(open) = s[..close].rfind('(') else {
+            break;
+        };
+        let inner = &s[open + 1..close];
+        if !is_default_annotation(inner) {
+            if inner.contains('|') || inner.contains(',') {
+                return Some(inner);
+            }
+            if fallback.is_none() {
+                fallback = Some(inner);
+            }
+        }
+        end = open;
+    }
+    fallback
 }
 
 fn normalized_chars(s: &str) -> impl Iterator<Item = char> + '_ {
@@ -526,6 +549,14 @@ pub fn load_catalog_from_cache(cache_path: &Path) -> Catalog {
     }
 }
 
+pub fn load_catalog_from_cache_as_live(cache_path: &Path) -> Catalog {
+    let mut catalog = load_catalog_from_cache(cache_path);
+    if catalog.source == CatalogSource::Cache {
+        catalog.source = CatalogSource::Live;
+    }
+    catalog
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,14 +579,18 @@ mod tests {
 
     #[test]
     fn test_parse_help_choices() {
-        let help = "  --effort   Reasoning effort (low|medium|high|xhigh|max|ultra)\n\
-                    --mode     Execution mode (accept-edits, auto, plan)\n";
+        let help = "  --effort   Reasoning effort (low|medium|high|xhigh|max|ultra) (default medium)\n\
+                    --mode     Execution mode (accept-edits, auto, plan) (default auto)\n";
         let (efforts, modes) = parse_help_choices(help);
         assert_eq!(
             efforts,
             vec!["low", "medium", "high", "xhigh", "max", "ultra"]
         );
         assert_eq!(modes, vec!["accept-edits", "auto", "plan"]);
+
+        let help_single = "  --mode     Execution mode (plan) (default plan)\n";
+        let (_, single_modes) = parse_help_choices(help_single);
+        assert_eq!(single_modes, vec!["plan"]);
     }
 
     #[test]

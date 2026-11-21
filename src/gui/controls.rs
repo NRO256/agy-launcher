@@ -3,6 +3,11 @@ use std::ptr::null_mut;
 use super::ffi::*;
 use super::helpers::{scale_dpi, set_window_text, to_wide};
 
+pub(crate) const DEFAULT_CLIENT_W: i32 = 700;
+pub(crate) const DEFAULT_CLIENT_H: i32 = 585;
+pub(crate) const MIN_CLIENT_W: i32 = 620;
+pub(crate) const MIN_CLIENT_H: i32 = 585;
+
 pub(crate) const IDC_WS_LABEL: usize = 1001;
 pub(crate) const IDC_WS_COMBO: usize = 1002;
 pub(crate) const IDC_WS_BROWSE: usize = 1003;
@@ -114,6 +119,9 @@ fn create_child(
 
 pub(crate) fn create_controls(parent: HWND, h_inst: HINSTANCE) -> ControlHandles {
     let label = |text: &str, id: usize| create_child(parent, h_inst, "STATIC", text, SS_LEFT, id);
+    let label_center = |text: &str, id: usize| {
+        create_child(parent, h_inst, "STATIC", text, SS_LEFT | SS_CENTERIMAGE, id)
+    };
     let button = |text: &str, style: DWORD, id: usize| {
         create_child(parent, h_inst, "BUTTON", text, style | WS_TABSTOP, id)
     };
@@ -149,7 +157,7 @@ pub(crate) fn create_controls(parent: HWND, h_inst: HINSTANCE) -> ControlHandles
         quota_edit: readonly_edit(IDC_QUOTA_EDIT),
         effort_label: label("推論の深さ(&E):", IDC_EFFORT_LABEL),
         effort_combo: combo(CBS_DROPDOWNLIST, IDC_EFFORT_COMBO),
-        mode_label: label("実行モード(&P):", IDC_MODE_LABEL),
+        mode_label: label_center("実行モード(&P):", IDC_MODE_LABEL),
         mode_combo: combo(CBS_DROPDOWNLIST, IDC_MODE_COMBO),
         continue_chk: button(
             "直近の会話を再開する(&U)（--continue）",
@@ -177,7 +185,7 @@ pub(crate) fn create_controls(parent: HWND, h_inst: HINSTANCE) -> ControlHandles
         preview_label: label("実行コマンドプレビュー(&V):", IDC_PREVIEW_LABEL),
         preview_edit: readonly_edit(IDC_PREVIEW_EDIT),
         copy_btn: button("コピー(&Y)", BS_PUSHBUTTON, IDC_COPY_BTN),
-        status_label: label("状態(&T):", IDC_STATUS_LABEL),
+        status_label: label_center("状態(&T):", IDC_STATUS_LABEL),
         status_edit: readonly_edit(IDC_STATUS_EDIT),
         open_btn: button("開く(&O)", BS_DEFPUSHBUTTON, IDC_OPEN_BTN),
         close_btn: button("閉じる(&C)", BS_PUSHBUTTON, IDC_CLOSE_BTN),
@@ -187,20 +195,31 @@ pub(crate) fn create_controls(parent: HWND, h_inst: HINSTANCE) -> ControlHandles
         SendMessageW(handles.quota_edit, EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
         SendMessageW(handles.preview_edit, EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
         SendMessageW(handles.status_edit, EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
+
+        let mut info = COMBOBOXINFO::default();
+        if GetComboBoxInfo(handles.ws_combo, &raw mut info) != 0 && info.hwndItem != 0 {
+            let cue = to_wide("フォルダパスを入力、またはここにドラッグ＆ドロップ");
+            SendMessageW(info.hwndItem, EM_SETCUEBANNER, 0, cue.as_ptr() as LPARAM);
+        }
     }
 
     handles
 }
 
-pub(crate) fn apply_font(handles: &ControlHandles, h_font: HFONT) {
-    if h_font == 0 {
-        return;
-    }
-    for hwnd in handles.all_hwnds() {
-        if hwnd != 0 {
-            unsafe {
-                SendMessageW(hwnd, WM_SETFONT, h_font as WPARAM, 1);
+pub(crate) fn apply_fonts(handles: &ControlHandles, ui_font: HFONT, mono_font: HFONT) {
+    if ui_font != 0 {
+        for hwnd in handles.all_hwnds() {
+            if hwnd != 0 && hwnd != handles.preview_edit {
+                unsafe {
+                    SendMessageW(hwnd, WM_SETFONT, ui_font as WPARAM, 1);
+                }
             }
+        }
+    }
+    let preview_font = if mono_font != 0 { mono_font } else { ui_font };
+    if preview_font != 0 && handles.preview_edit != 0 {
+        unsafe {
+            SendMessageW(handles.preview_edit, WM_SETFONT, preview_font as WPARAM, 1);
         }
     }
 }
@@ -378,7 +397,30 @@ pub(crate) fn is_combo_dropped(hwnd_combo: HWND) -> bool {
 }
 
 pub(crate) fn is_any_catalog_combo_dropped(handles: &ControlHandles) -> bool {
-    is_combo_dropped(handles.model_combo) || is_combo_dropped(handles.effort_combo)
+    is_combo_dropped(handles.model_combo)
+        || is_combo_dropped(handles.effort_combo)
+        || is_combo_dropped(handles.mode_combo)
+}
+
+pub(crate) fn is_ctrl_a_target(handles: &ControlHandles, hwnd_focus: HWND) -> bool {
+    if hwnd_focus == 0 {
+        return false;
+    }
+    if hwnd_focus == handles.quota_edit
+        || hwnd_focus == handles.preview_edit
+        || hwnd_focus == handles.status_edit
+    {
+        return true;
+    }
+    if handles.ws_combo != 0 {
+        let mut info = COMBOBOXINFO::default();
+        if unsafe { GetComboBoxInfo(handles.ws_combo, &raw mut info) } != 0
+            && info.hwndItem == hwnd_focus
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn find_dropped_combo_for_focus(

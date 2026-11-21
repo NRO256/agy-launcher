@@ -13,11 +13,52 @@ pub struct LaunchSpec {
     pub dangerously_skip_permissions: bool,
 }
 
-pub fn resolve_workspace_path_input(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_matches('"').trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
-        return None;
+pub(crate) fn strip_trailing_sep(s: &str) -> &str {
+    if !s.ends_with(['\\', '/']) {
+        return s;
     }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let rest = &s[2..];
+        if rest.bytes().all(|b| b == b'\\' || b == b'/') {
+            return &s[..3];
+        }
+    }
+    if let Some(after_prefix) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix(r"\\.\")) {
+        let ab = after_prefix.as_bytes();
+        if ab.len() >= 3
+            && ab[0].is_ascii_alphabetic()
+            && ab[1] == b':'
+            && after_prefix[2..].bytes().all(|b| b == b'\\' || b == b'/')
+        {
+            return &s[..7];
+        }
+    }
+    if let Some(unc_body) = s.strip_prefix(r"\\").or_else(|| s.strip_prefix("//"))
+        && !unc_body.starts_with(['?', '.'])
+    {
+        let trimmed_end = unc_body.trim_end_matches(['\\', '/']);
+        let mut comps = trimmed_end.split(['\\', '/']).filter(|c| !c.is_empty());
+        let c1 = comps.next();
+        let c2 = comps.next();
+        let c3 = comps.next();
+        if c1.is_some() && c2.is_some() && c3.is_none() {
+            let base_len = 2 + trimmed_end.len();
+            return &s[..base_len + 1];
+        }
+        if c1.is_some() && c2.is_none() {
+            return s;
+        }
+    }
+    let trimmed = s.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return &s[..1];
+    }
+    trimmed
+}
+
+pub fn resolve_workspace_path_input(raw: &str) -> Option<String> {
+    let trimmed = validate_workspace_str(raw).ok()?;
     let path = Path::new(trimmed);
     if path.is_dir() {
         return Some(trimmed.to_string());
@@ -26,20 +67,29 @@ pub fn resolve_workspace_path_input(raw: &str) -> Option<String> {
         return path
             .parent()
             .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
-            .map(|p| p.to_string_lossy().into_owned());
+            .map(|p| {
+                let s = p.to_string_lossy();
+                strip_trailing_sep(&s).to_string()
+            });
     }
     None
 }
 
 pub fn validate_workspace_str(workspace: &str) -> Result<&str, String> {
-    let trimmed = workspace.trim();
+    let mut trimmed = workspace.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        trimmed = inner.trim();
+    }
     if trimmed.is_empty() {
         return Err("ワークスペースのパスが入力されていません。".to_string());
     }
     if trimmed.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
         return Err("ワークスペースのパスに不正な制御文字が含まれています。".to_string());
     }
-    Ok(trimmed)
+    Ok(strip_trailing_sep(trimmed))
 }
 
 pub fn build_agy_args(spec: &LaunchSpec) -> Result<Vec<String>, String> {
@@ -116,7 +166,7 @@ pub fn build_pwsh_script(
     if let Some(ws) = include_cd_in_script {
         script.push_str("Set-Location -LiteralPath ");
         script.push_str(&escape_pwsh_single_quoted(ws));
-        script.push_str("; ");
+        script.push_str(" -ErrorAction Stop; ");
     }
     script.push_str("& ");
     script.push_str(&escape_pwsh_single_quoted(agy_exe));
@@ -284,9 +334,38 @@ mod tests {
             &["--model".to_string(), "gemini-4-hydrogen-high".to_string()],
             Some("C:\\Work\\semi;colon"),
         );
-        assert!(script.contains("Set-Location -LiteralPath 'C:\\Work\\semi;colon'"));
+        assert!(
+            script.contains("Set-Location -LiteralPath 'C:\\Work\\semi;colon' -ErrorAction Stop")
+        );
         assert!(script.contains("'C:\\Users\\O''Brien\\agy.exe'"));
         let b64 = encode_utf16le_base64("abc");
         assert_eq!(b64, "YQBiAGMA");
+    }
+
+    #[test]
+    fn test_validate_workspace_quotes_and_trailing_separators() {
+        assert_eq!(
+            validate_workspace_str(r#"  "C:\Work\proj\"  "#).expect("valid"),
+            r"C:\Work\proj"
+        );
+        assert_eq!(validate_workspace_str(r"C:\").expect("drive root"), r"C:\");
+        assert_eq!(validate_workspace_str("C:/").expect("drive slash"), "C:/");
+        assert_eq!(
+            validate_workspace_str(r"C:\\").expect("drive multi"),
+            r"C:\"
+        );
+        assert_eq!(
+            validate_workspace_str(r"\\server\share\").expect("unc root"),
+            r"\\server\share\"
+        );
+        assert_eq!(
+            validate_workspace_str(r"\\server\share").expect("unc root no slash"),
+            r"\\server\share"
+        );
+        assert_eq!(
+            validate_workspace_str(r"\\server\share\sub\").expect("unc subdir"),
+            r"\\server\share\sub"
+        );
+        assert!(validate_workspace_str(r#"  ""  "#).is_err());
     }
 }
