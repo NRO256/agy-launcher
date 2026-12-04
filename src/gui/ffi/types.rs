@@ -150,6 +150,13 @@ pub(crate) struct INITCOMMONCONTROLSEX {
 }
 
 #[repr(C)]
+pub(crate) struct NMHDR {
+    pub hwndFrom: HWND,
+    pub idFrom: usize,
+    pub code: UINT,
+}
+
+#[repr(C)]
 pub(crate) struct COMBOBOXINFO {
     pub cbSize: DWORD,
     pub rcItem: RECT,

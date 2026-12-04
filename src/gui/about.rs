@@ -18,12 +18,12 @@ pub(crate) const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 pub(crate) const APP_DOWNLOAD_URL: &str = "https://github.com/NRO256/agy-launcher/releases";
 
 const IDC_ABOUT_INFO_EDIT: usize = 3001;
-const IDC_ABOUT_OPEN_URL: usize = 3002;
-const IDC_ABOUT_COPY_URL: usize = 3003;
-const IDC_ABOUT_CLOSE: usize = 3004;
+const IDC_ABOUT_URL_LINK: usize = 3002;
+const IDC_ABOUT_OPEN_URL: usize = 3003;
+const IDC_ABOUT_COPY_URL: usize = 3004;
 
-const ABOUT_CLIENT_W: i32 = 480;
-const ABOUT_CLIENT_H: i32 = 176;
+const ABOUT_CLIENT_W: i32 = 500;
+const ABOUT_CLIENT_H: i32 = 188;
 
 static REGISTER_ABOUT_CLASS: Once = Once::new();
 
@@ -31,11 +31,14 @@ struct AboutDialogState {
     closed: Cell<bool>,
 }
 
-/// バージョン情報ダイアログに表示する 4 項目（ソフトウェア名・作成者・バージョン・ダウンロード先）を生成する。
-pub(crate) fn format_about_info_text() -> String {
-    format!(
-        "ソフトウェア名: {APP_NAME}\r\n作成者: {APP_AUTHOR}\r\nバージョン: {APP_VERSION}\r\nダウンロード先: {APP_DOWNLOAD_URL}"
-    )
+/// バージョン情報ダイアログの上部欄に表示する 3 項目（ソフトウェア名・作成者・バージョン）を生成する。
+pub(crate) fn format_about_summary_text() -> String {
+    format!("ソフトウェア名: {APP_NAME}\r\n作成者: {APP_AUTHOR}\r\nバージョン: {APP_VERSION}")
+}
+
+/// バージョン情報ダイアログの 4 項目目（SysLink ハイパーリンク）のマークアップを生成する。
+pub(crate) fn format_about_link_markup() -> String {
+    format!("ダウンロード先: <a href=\"{APP_DOWNLOAD_URL}\">{APP_DOWNLOAD_URL}</a>")
 }
 
 fn calc_modal_pos(parent: HWND, win_w: i32, win_h: i32) -> (i32, i32) {
@@ -140,14 +143,24 @@ fn copy_download_url(hwnd: HWND) {
 
 fn handle_about_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
     match msg {
-        DM_GETDEFID => (DC_HASDEFID << 16) | (IDC_ABOUT_CLOSE as LRESULT),
+        DM_GETDEFID => (DC_HASDEFID << 16) | (IDOK as LRESULT),
+        WM_NOTIFY => {
+            if l_param != 0 {
+                let nmhdr = unsafe { &*(l_param as *const NMHDR) };
+                if nmhdr.idFrom == IDC_ABOUT_URL_LINK && matches!(nmhdr.code, NM_CLICK | NM_RETURN)
+                {
+                    open_download_url(hwnd);
+                }
+            }
+            0
+        }
         WM_COMMAND => {
             let ctrl_id = w_param & 0xFFFF;
             let notify = ((w_param >> 16) & 0xFFFF) as u16;
             match (ctrl_id, notify) {
                 (IDC_ABOUT_OPEN_URL, BN_CLICKED) => open_download_url(hwnd),
                 (IDC_ABOUT_COPY_URL, BN_CLICKED) => copy_download_url(hwnd),
-                (IDC_ABOUT_CLOSE, BN_CLICKED) | (IDOK, _) | (IDCANCEL, _) => {
+                (IDOK, _) | (IDCANCEL, _) => {
                     mark_about_closed(hwnd);
                 }
                 _ => {}
@@ -267,28 +280,39 @@ pub(crate) fn show_about_dialog(parent: HWND) {
     let h_font = create_ui_font(dpi);
     let s = |v: i32| scale_dpi(v, dpi);
     let margin = s(14);
-    let info_w = client_w - margin * 2;
-    let info_h = s(104);
-    let btn_y = margin + info_h + s(12);
+    let content_w = client_w - margin * 2;
+    let info_h = s(78);
+    let link_y = margin + info_h + s(10);
+    let link_h = s(28);
+    let btn_y = link_y + link_h + s(14);
     let btn_h = s(30);
     let btn_gap = s(8);
     let open_w = s(174);
     let copy_w = s(112);
-    let close_w = s(96);
+    let ok_w = s(96);
 
     let ctx = AboutDialogCtx {
         parent: dlg,
         h_inst,
         font: h_font,
     };
-    let info_text = format_about_info_text();
+    let info_text = format_about_summary_text();
     let info_edit = ctx.create_child(
         WS_EX_CLIENTEDGE,
         "EDIT",
         &info_text,
         WS_TABSTOP | ES_MULTILINE | ES_READONLY | ES_AUTOHSCROLL,
-        (margin, margin, info_w, info_h),
+        (margin, margin, content_w, info_h),
         IDC_ABOUT_INFO_EDIT,
+    );
+    let link_markup = format_about_link_markup();
+    let _url_link = ctx.create_child(
+        0,
+        "SysLink",
+        &link_markup,
+        WS_TABSTOP,
+        (margin, link_y, content_w, link_h),
+        IDC_ABOUT_URL_LINK,
     );
     let _open_btn = ctx.create_child(
         0,
@@ -306,13 +330,13 @@ pub(crate) fn show_about_dialog(parent: HWND) {
         (margin + open_w + btn_gap, btn_y, copy_w, btn_h),
         IDC_ABOUT_COPY_URL,
     );
-    let _close_btn = ctx.create_child(
+    let _ok_btn = ctx.create_child(
         0,
         "BUTTON",
-        "閉じる(&X)",
+        "OK",
         WS_TABSTOP | BS_DEFPUSHBUTTON,
-        (client_w - margin - close_w, btn_y, close_w, btn_h),
-        IDC_ABOUT_CLOSE,
+        (client_w - margin - ok_w, btn_y, ok_w, btn_h),
+        IDOK,
     );
 
     let state = AboutDialogState {
@@ -399,17 +423,22 @@ mod tests {
     }
 
     #[test]
-    fn test_about_info_text_has_only_four_required_fields() {
-        let text = format_about_info_text();
-        let lines: Vec<&str> = text.split("\r\n").collect();
-        assert_eq!(lines.len(), 4, "About dialog must contain exactly 4 lines");
+    fn test_about_info_has_only_four_required_fields() {
+        let summary = format_about_summary_text();
+        let lines: Vec<&str> = summary.split("\r\n").collect();
+        assert_eq!(lines.len(), 3, "Summary edit must contain exactly 3 lines");
         assert_eq!(lines[0], format!("ソフトウェア名: {APP_NAME}"));
         assert_eq!(lines[1], format!("作成者: {APP_AUTHOR}"));
         assert_eq!(
             lines[2],
             format!("バージョン: v{}", env!("CARGO_PKG_VERSION"))
         );
-        assert_eq!(lines[3], format!("ダウンロード先: {APP_DOWNLOAD_URL}"));
+
+        let link = format_about_link_markup();
+        assert_eq!(
+            link,
+            format!("ダウンロード先: <a href=\"{APP_DOWNLOAD_URL}\">{APP_DOWNLOAD_URL}</a>")
+        );
     }
 
     #[test]
@@ -443,7 +472,7 @@ mod tests {
             );
         }
 
-        let about_buttons = ["ダウンロード先を開く(&D)", "URLコピー(&C)", "閉じる(&X)"];
+        let about_buttons = ["ダウンロード先を開く(&D)", "URLコピー(&C)"];
         let mut about_seen = HashSet::new();
         for label in about_buttons {
             let key = extract_access_key(label)

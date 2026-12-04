@@ -112,6 +112,9 @@ pub(crate) const WM_CLOSE: UINT = 0x0010;
 pub(crate) const WM_GETMINMAXINFO: UINT = 0x0024;
 pub(crate) const WM_SETFONT: UINT = 0x0030;
 pub(crate) const WM_COPYDATA: UINT = 0x004A;
+pub(crate) const WM_NOTIFY: UINT = 0x004E;
+pub(crate) const NM_CLICK: UINT = (-2i32) as UINT;
+pub(crate) const NM_RETURN: UINT = (-4i32) as UINT;
 pub(crate) const WM_KEYDOWN: UINT = 0x0100;
 pub(crate) const WM_SYSKEYDOWN: UINT = 0x0104;
 pub(crate) const WM_SYSKEYUP: UINT = 0x0105;
@@ -167,6 +170,7 @@ pub(crate) const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 
 // Common Controls
 pub(crate) const ICC_STANDARD_CLASSES: DWORD = 0x0000_4000;
+pub(crate) const ICC_LINK_CLASS: DWORD = 0x0000_8000;
 
 // Font
 pub(crate) const FW_NORMAL: i32 = 400;

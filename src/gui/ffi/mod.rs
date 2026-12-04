@@ -21,6 +21,7 @@ mod tests {
         assert_eq!(size_of::<MONITORINFO>(), 40);
         assert_eq!(size_of::<WNDCLASSEXW>(), 80);
         assert_eq!(size_of::<INITCOMMONCONTROLSEX>(), 8);
+        assert_eq!(size_of::<NMHDR>(), 24);
         assert_eq!(size_of::<JOBOBJECT_BASIC_LIMIT_INFORMATION>(), 64);
         assert_eq!(size_of::<IO_COUNTERS>(), 48);
         assert_eq!(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(), 144);
