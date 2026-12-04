@@ -504,20 +504,64 @@ pub fn spawn_quota_fetch_and_watch(hwnd: HWND) -> bool {
     true
 }
 
+fn should_fallback_to_prompt_usage(err: &str) -> bool {
+    !err.contains("制限時間")
+}
+
 fn fetch_quota_sync() -> Result<QuotaReport, String> {
     let agy_exe = find_executable("agy.exe")
         .ok_or_else(|| "agy.exe が PATH 上に見つかりません。".to_string())?;
-    let out = run_command_with_timeout(
+    let now = current_unix_secs();
+
+    match run_command_with_timeout(
         &agy_exe,
-        &["-p", "/usage", "--output-format", "json"],
+        &["usage", "--output-format", "json"],
         QUOTA_TIMEOUT_MS,
-    )?;
-    parse_usage_json(&out, current_unix_secs())
+    ) {
+        Ok(out) => match parse_usage_json(&out, now) {
+            Ok(report) => Ok(report),
+            Err(parse_err) => {
+                // 新コマンドの出力解析に失敗した場合は旧コマンド形式へフォールバックを試みる
+                if let Ok(fallback_out) = run_command_with_timeout(
+                    &agy_exe,
+                    &["-p", "/usage", "--output-format", "json"],
+                    QUOTA_TIMEOUT_MS,
+                ) && let Ok(report) = parse_usage_json(&fallback_out, current_unix_secs())
+                {
+                    return Ok(report);
+                }
+                Err(parse_err)
+            }
+        },
+        Err(primary_err) => {
+            if !should_fallback_to_prompt_usage(&primary_err) {
+                return Err(primary_err);
+            }
+            match run_command_with_timeout(
+                &agy_exe,
+                &["-p", "/usage", "--output-format", "json"],
+                QUOTA_TIMEOUT_MS,
+            ) {
+                Ok(out) => parse_usage_json(&out, current_unix_secs()),
+                Err(_) => Err(primary_err),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_should_fallback_to_prompt_usage() {
+        assert!(should_fallback_to_prompt_usage(
+            "agy.exe がエラー終了しました (exit code: 1): unknown command \"usage\""
+        ));
+        assert!(!should_fallback_to_prompt_usage(
+            "agy.exe が制限時間（20秒）内に完了しませんでした。"
+        ));
+    }
 
     #[test]
     fn test_run_command_with_timeout_success_and_timeout() {

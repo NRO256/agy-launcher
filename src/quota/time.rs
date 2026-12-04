@@ -127,8 +127,12 @@ fn parse_iso_to_utc(reset_iso: &str) -> Option<UtcDateTime> {
 }
 
 /// ISO8601 日時文字列（UTC や `+HH:MM` / `-HH:MM` 等）を OS のローカルタイムゾーンの短い表記に変換する。
+/// UNIX エポック（1970年以前）などの未設定センチネル値は `None` を返す。
 pub fn format_reset_local_short(reset_iso: &str) -> Option<String> {
     let utc = parse_iso_to_utc(reset_iso)?;
+    if utc.year <= 1970 {
+        return None;
+    }
     let utc_st = crate::gui::ffi::SYSTEMTIME {
         wYear: u16::try_from(utc.year).ok()?,
         wMonth: utc.month as u16,
@@ -157,8 +161,12 @@ pub fn format_reset_local_short(reset_iso: &str) -> Option<String> {
 }
 
 /// ISO8601 日時文字列（UTC や `+HH:MM` / `-HH:MM` 等）を日本標準時（UTC+9）の短い表記に変換する。
+/// UNIX エポック（1970年以前）などの未設定センチネル値は `None` を返す。
 pub fn format_reset_jst_short(reset_iso: &str) -> Option<String> {
     let utc = parse_iso_to_utc(reset_iso)?;
+    if utc.year <= 1970 {
+        return None;
+    }
     let jst = shift_minutes(utc, 9 * 60);
     Some(format!(
         "{:02}/{:02} {:02}:{:02}リセット",

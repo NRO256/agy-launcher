@@ -20,7 +20,7 @@ pub struct QuotaReport {
     pub fetched_at_unix: u64,
 }
 
-/// `agy -p "/usage" --output-format json` の出力からクォータ一覧を解析する。
+/// `agy usage --output-format json`（および旧 `agy -p "/usage" --output-format json`）の出力からクォータ一覧を解析する。
 pub fn parse_usage_json(raw_json: &str, fetched_at_unix: u64) -> Result<QuotaReport, String> {
     let status = extract_json_string_field(raw_json, "status");
     if let Some(st) = status.as_deref()
@@ -300,5 +300,26 @@ mod tests {
         )
         .expect_err("unparseable response should fail with snippet");
         assert!(err.contains("unexpected format line"), "err: {err}");
+    }
+
+    #[test]
+    fn parses_agy_usage_subcommand_json_and_omits_epoch_sentinel_reset() {
+        let usage_subcmd_json = r#"{"conversation_id":"","status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t44%\t2026-12-08T06:00:20Z\nGemini Models\tFive Hour Limit Remaining\t98%\t2026-12-05T03:39:32Z\nClaude and GPT models\tWeekly Limit Remaining\t50%\t2026-12-07T22:26:48Z\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z\n","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0},"command":{"name":"usage","data":{"groups":[]}}}"#;
+        let report =
+            parse_usage_json(usage_subcmd_json, 1_765_000_000).expect("usage subcommand json");
+        assert_eq!(report.buckets.len(), 4);
+        assert_eq!(format_reset_local_short("1970-01-01T00:00:00Z"), None);
+        assert_eq!(format_reset_jst_short("1970-01-01T00:00:00Z"), None);
+        assert_eq!(format_reset_local_short("0001-01-01T00:00:00Z"), None);
+
+        let claude_txt = format_quota_for_model(&report, "claude-opus-5-5", "Claude Opus 5.5");
+        assert!(
+            claude_txt.starts_with("5時間残り: 100% / 週間残り: 50% ("),
+            "unexpected epoch formatting: {claude_txt}"
+        );
+        assert!(
+            !claude_txt.contains("01/01 09:00"),
+            "epoch sentinel should not be displayed: {claude_txt}"
+        );
     }
 }
