@@ -202,6 +202,7 @@ pub(crate) const LOAD_LIBRARY_SEARCH_SYSTEM32: DWORD = 0x0000_0800;
 pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: DWORD = 0x0000_0400;
 pub(crate) const INVALID_FILE_ATTRIBUTES: DWORD = u32::MAX;
 pub(crate) const FILE_FLAG_OPEN_REPARSE_POINT: DWORD = 0x0020_0000;
+pub(crate) const CP_ACP: UINT = 0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -582,6 +583,14 @@ unsafe extern "system" {
 unsafe extern "system" {
     pub(crate) fn SetDefaultDllDirectories(DirectoryFlags: DWORD) -> BOOL;
     pub(crate) fn GetFileAttributesW(lpFileName: *const u16) -> DWORD;
+    pub(crate) fn MultiByteToWideChar(
+        CodePage: UINT,
+        dwFlags: DWORD,
+        lpMultiByteStr: *const u8,
+        cbMultiByte: i32,
+        lpWideCharStr: *mut u16,
+        cchWideChar: i32,
+    ) -> i32;
     pub(crate) fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
     pub(crate) fn GetSystemDirectoryW(lpBuffer: *mut u16, uSize: UINT) -> UINT;
     pub(crate) fn CloseHandle(hObject: HANDLE) -> BOOL;

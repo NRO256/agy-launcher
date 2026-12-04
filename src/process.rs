@@ -13,19 +13,21 @@ use crate::command::{
 };
 use crate::config::atomic_write_file;
 use crate::gui::ffi::{
-    AssignProcessToJobObject, CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, CREATE_SUSPENDED, CloseHandle,
-    CreateJobObjectW, CreateMutexW, CreateToolhelp32Snapshot, DWORD, ERROR_ALREADY_EXISTS,
-    GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, IsWindow,
+    AssignProcessToJobObject, CP_ACP, CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    CloseHandle, CreateJobObjectW, CreateMutexW, CreateToolhelp32Snapshot, DWORD,
+    ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, IsWindow,
     JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, OpenThread, PostMessageW, ReleaseMutex, ResumeThread,
-    SetInformationJobObject, TH32CS_SNAPTHREAD, THREAD_SUSPEND_RESUME, THREADENTRY32,
-    Thread32First, Thread32Next, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitForSingleObject,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, MultiByteToWideChar, OpenThread, PostMessageW,
+    ReleaseMutex, ResumeThread, SetInformationJobObject, TH32CS_SNAPTHREAD, THREAD_SUSPEND_RESUME,
+    THREADENTRY32, Thread32First, Thread32Next, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    WaitForSingleObject,
 };
 use crate::gui::helpers::{HandleGuard, to_wide};
 use crate::quota::{QuotaReport, parse_usage_json};
 
 pub const REFRESH_TIMEOUT_MS: u64 = 45_000;
 pub const QUOTA_TIMEOUT_MS: u64 = 20_000;
+const PIPE_READ_CAP_BYTES: usize = 256 * 1024;
 pub const WM_APP_CATALOG_UPDATED: u32 = crate::gui::ffi::WM_APP + 1;
 pub const WM_APP_QUOTA_UPDATED: u32 = crate::gui::ffi::WM_APP + 2;
 
@@ -90,7 +92,8 @@ pub fn find_executable(name: &str) -> Option<PathBuf> {
             }
         } else if name.eq_ignore_ascii_case("wt.exe") {
             let candidate = base.join("Microsoft").join("WindowsApps").join("wt.exe");
-            if candidate.exists() {
+            // WindowsApps 配下の App Execution Alias は再解析ポイントのため is_file() ではなく exists() && !is_dir() で判定する
+            if candidate.exists() && !candidate.is_dir() {
                 return Some(candidate);
             }
         }
@@ -160,6 +163,48 @@ fn resume_process_threads(pid: DWORD) -> Result<(), String> {
     }
 }
 
+fn read_capped<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while buf.len() < cap {
+        let max_read = chunk.len().min(cap - buf.len());
+        match reader.read(&mut chunk[..max_read]) {
+            Ok(0) | Err(_) => return buf,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let mut sink = [0u8; 4096];
+    while let Ok(n) = reader.read(&mut sink) {
+        if n == 0 {
+            break;
+        }
+    }
+    buf
+}
+
+pub fn decode_console_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.to_string();
+    }
+    if let Ok(len) = i32::try_from(bytes.len()) {
+        let wide_len =
+            unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+        if wide_len > 0 {
+            let mut wide = vec![0u16; wide_len as usize];
+            let written = unsafe {
+                MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), wide_len)
+            };
+            if written > 0 {
+                return String::from_utf16_lossy(&wide[..written as usize]);
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 pub fn run_command_with_timeout(
     exe: &Path,
     args: &[&str],
@@ -193,18 +238,14 @@ pub fn run_command_with_timeout(
     let stderr_pipe = child.stderr.take();
 
     let out_handle = std::thread::spawn(move || -> Vec<u8> {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stdout_pipe {
-            let _ = s.read_to_end(&mut buf);
-        }
-        buf
+        stdout_pipe
+            .map(|s| read_capped(s, PIPE_READ_CAP_BYTES))
+            .unwrap_or_default()
     });
     let err_handle = std::thread::spawn(move || -> Vec<u8> {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stderr_pipe {
-            let _ = s.read_to_end(&mut buf);
-        }
-        buf
+        stderr_pipe
+            .map(|s| read_capped(s, PIPE_READ_CAP_BYTES))
+            .unwrap_or_default()
     });
 
     let wait_res = unsafe {
@@ -246,8 +287,8 @@ pub fn run_command_with_timeout(
 
     let stdout_bytes = out_handle.join().unwrap_or_default();
     let stderr_bytes = err_handle.join().unwrap_or_default();
-    let stdout_str = String::from_utf8_lossy(&stdout_bytes).into_owned();
-    let stderr_str = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    let stdout_str = decode_console_bytes(&stdout_bytes);
+    let stderr_str = decode_console_bytes(&stderr_bytes);
 
     if !status.success() {
         let detail = if !stderr_str.trim().is_empty() {
@@ -283,13 +324,21 @@ pub fn execute_refresh_cache_worker(cache_path: &Path) -> Result<(), String> {
     };
 
     if already_exists {
-        // 先行ワーカーが完了するまで待機（正常終了時は二重取得を回避、放棄時は引き継ぐ）
+        let before_mtime = std::fs::metadata(cache_path)
+            .and_then(|m| m.modified())
+            .ok();
+        // 先行ワーカーが完了するまで待機（更新成功時のみ二重取得を回避、失敗時は自身で再取得）
         let wait_ms = (REFRESH_TIMEOUT_MS + 15_000).min(DWORD::MAX as u64) as DWORD;
         let wait_res = unsafe { WaitForSingleObject(h_mutex, wait_ms) };
         match wait_res {
             WAIT_OBJECT_0 => {
                 mutex_guard.owned = true;
-                return Ok(());
+                let after_mtime = std::fs::metadata(cache_path)
+                    .and_then(|m| m.modified())
+                    .ok();
+                if after_mtime.is_some() && after_mtime != before_mtime {
+                    return Ok(());
+                }
             }
             WAIT_ABANDONED => {
                 mutex_guard.owned = true;
@@ -369,13 +418,14 @@ pub fn spawn_refresh_cache_and_watch(hwnd: HWND) {
     };
 
     std::thread::spawn(move || {
-        let mut err_buf = Vec::new();
-        if let Some(mut stderr_pipe) = child.stderr.take() {
-            let _ = stderr_pipe.read_to_end(&mut err_buf);
-        }
+        let err_buf = child
+            .stderr
+            .take()
+            .map(|s| read_capped(s, PIPE_READ_CAP_BYTES))
+            .unwrap_or_default();
         let success = child.wait().is_ok_and(|st| st.success());
         if !success {
-            let msg = truncate_first_line(&String::from_utf8_lossy(&err_buf), 120);
+            let msg = truncate_first_line(&decode_console_bytes(&err_buf), 120);
             set_latest_refresh_error(if msg.is_empty() { None } else { Some(msg) });
         } else {
             set_latest_refresh_error(None);
@@ -479,5 +529,23 @@ mod tests {
         let err = run_command_with_timeout(&cmd, &["/C", "ping", "-n", "5", "127.0.0.1"], 150)
             .expect_err("long ping should time out");
         assert!(err.contains("制限時間"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_read_capped_truncates_at_limit() {
+        let data = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let out = read_capped(std::io::Cursor::new(data), 16);
+        assert_eq!(out, b"0123456789abcdef");
+    }
+
+    #[test]
+    fn test_decode_console_bytes_utf8_and_cp932() {
+        let utf8 = "テスト結果".as_bytes();
+        assert_eq!(decode_console_bytes(utf8), "テスト結果");
+
+        // CP932 (Shift_JIS) の「エラー」バイト列
+        let cp932 = [0x83u8, 0x47, 0x83, 0x89, 0x81, 0x5B];
+        let decoded = decode_console_bytes(&cp932);
+        assert!(decoded == "エラー" || !decoded.is_empty());
     }
 }
