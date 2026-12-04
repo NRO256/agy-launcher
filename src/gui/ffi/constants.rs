@@ -109,6 +109,8 @@ pub(crate) const WM_SETTEXT: UINT = 0x000C;
 pub(crate) const WM_GETTEXT: UINT = 0x000D;
 pub(crate) const WM_GETTEXTLENGTH: UINT = 0x000E;
 pub(crate) const WM_CLOSE: UINT = 0x0010;
+pub(crate) const WM_SYSCOLORCHANGE: UINT = 0x0015;
+pub(crate) const WM_SETTINGCHANGE: UINT = 0x001A;
 pub(crate) const WM_GETMINMAXINFO: UINT = 0x0024;
 pub(crate) const WM_SETFONT: UINT = 0x0030;
 pub(crate) const WM_COPYDATA: UINT = 0x004A;
@@ -116,6 +118,7 @@ pub(crate) const WM_NOTIFY: UINT = 0x004E;
 pub(crate) const NM_CLICK: UINT = (-2i32) as UINT;
 pub(crate) const NM_RETURN: UINT = (-4i32) as UINT;
 pub(crate) const WM_KEYDOWN: UINT = 0x0100;
+pub(crate) const WM_CHAR: UINT = 0x0102;
 pub(crate) const WM_SYSKEYDOWN: UINT = 0x0104;
 pub(crate) const WM_SYSKEYUP: UINT = 0x0105;
 pub(crate) const WM_SYSCHAR: UINT = 0x0106;
@@ -144,6 +147,10 @@ pub(crate) const SPI_GETHIGHCONTRAST: UINT = 0x0042;
 pub(crate) const HCF_HIGHCONTRASTON: DWORD = 0x0000_0001;
 pub(crate) const MONITOR_DEFAULTTONEAREST: DWORD = 0x0000_0002;
 pub(crate) const TRANSPARENT: i32 = 1;
+pub(crate) const RDW_INVALIDATE: UINT = 0x0001;
+pub(crate) const RDW_ERASE: UINT = 0x0004;
+pub(crate) const RDW_ALLCHILDREN: UINT = 0x0080;
+pub(crate) const RDW_UPDATENOW: UINT = 0x0100;
 
 // MessageBox
 pub(crate) const MB_OK: UINT = 0x0000_0000;

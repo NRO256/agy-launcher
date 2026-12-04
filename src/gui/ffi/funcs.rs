@@ -74,6 +74,12 @@ unsafe extern "system" {
     pub(crate) fn GetFocus() -> HWND;
     pub(crate) fn GetKeyState(nVirtKey: i32) -> i16;
     pub(crate) fn InvalidateRect(hwnd: HWND, lpRect: *const RECT, bErase: BOOL) -> BOOL;
+    pub(crate) fn RedrawWindow(
+        hWnd: HWND,
+        lprcUpdate: *const RECT,
+        hrgnUpdate: HANDLE,
+        flags: UINT,
+    ) -> BOOL;
     pub(crate) fn GetComboBoxInfo(hwndCombo: HWND, pcbi: *mut COMBOBOXINFO) -> BOOL;
     pub(crate) fn MessageBoxW(
         hwnd: HWND,

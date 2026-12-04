@@ -369,6 +369,22 @@ pub(crate) fn show_about_dialog(parent: HWND) {
         if msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE {
             break;
         }
+        if msg.message == WM_KEYDOWN
+            && msg.wParam == VK_A
+            && super::is_key_down(VK_CONTROL)
+            && !super::is_key_down(VK_MENU)
+            && !super::is_key_down(VK_SHIFT)
+            && info_edit != 0
+            && unsafe { GetFocus() } == info_edit
+        {
+            unsafe {
+                SendMessageW(info_edit, EM_SETSEL, 0, -1);
+            }
+            continue;
+        }
+        if msg.message == WM_CHAR && msg.wParam == 0x01 && msg.hwnd == info_edit {
+            continue;
+        }
         if unsafe { IsDialogMessageW(dlg, &raw mut msg) } == 0 {
             unsafe {
                 TranslateMessage(&raw const msg);

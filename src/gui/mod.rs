@@ -64,7 +64,7 @@ fn create_main_menu() -> HMENU {
     h_menu
 }
 
-fn is_key_down(vk: i32) -> bool {
+pub(super) fn is_key_down(vk: i32) -> bool {
     unsafe { (GetKeyState(vk) as u16 & 0x8000) != 0 }
 }
 

@@ -134,6 +134,17 @@ fn handle_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LR
             on_dpi_changed(hwnd, w_param, l_param);
             0
         }
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+            unsafe {
+                RedrawWindow(
+                    hwnd,
+                    null(),
+                    0,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+            }
+            0
+        }
         WM_DROPFILES => {
             on_drop_files(w_param);
             0

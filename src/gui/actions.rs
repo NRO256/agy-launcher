@@ -320,7 +320,9 @@ pub(super) fn on_command(hwnd: HWND, w_param: WPARAM) {
             }
         }
         (IDC_MODEL_COMBO | IDC_EFFORT_COMBO | IDC_MODE_COMBO, CBN_CLOSEUP) => {
-            if with_state(|s| s.pending_catalog_reload).unwrap_or(false) {
+            if with_state(|s| s.pending_catalog_reload && !is_any_catalog_combo_dropped(&s.handles))
+                .unwrap_or(false)
+            {
                 apply_reloaded_catalog(true);
             }
         }
