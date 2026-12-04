@@ -13,11 +13,13 @@ use crate::command::{
 };
 use crate::config::atomic_write_file;
 use crate::gui::ffi::{
-    AssignProcessToJobObject, CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, CloseHandle, CreateJobObjectW,
-    CreateMutexW, DWORD, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, IsWindow,
+    AssignProcessToJobObject, CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, CREATE_SUSPENDED, CloseHandle,
+    CreateJobObjectW, CreateMutexW, CreateToolhelp32Snapshot, DWORD, ERROR_ALREADY_EXISTS,
+    GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, IsWindow,
     JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, PostMessageW, ReleaseMutex, SetInformationJobObject,
-    WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitForSingleObject,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, OpenThread, PostMessageW, ReleaseMutex, ResumeThread,
+    SetInformationJobObject, TH32CS_SNAPTHREAD, THREAD_SUSPEND_RESUME, THREADENTRY32,
+    Thread32First, Thread32Next, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitForSingleObject,
 };
 use crate::gui::helpers::{HandleGuard, to_wide};
 use crate::quota::{QuotaReport, parse_usage_json};
@@ -121,6 +123,43 @@ fn create_kill_on_close_job() -> Option<HandleGuard> {
     Some(HandleGuard(h_job))
 }
 
+fn resume_process_threads(pid: DWORD) -> Result<(), String> {
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snap == INVALID_HANDLE_VALUE || snap == 0 {
+        return Err(format!(
+            "スレッドスナップショットの作成に失敗しました: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let _snap_guard = HandleGuard(snap);
+
+    let mut entry = THREADENTRY32 {
+        dwSize: std::mem::size_of::<THREADENTRY32>() as DWORD,
+        ..Default::default()
+    };
+    let mut resumed_any = false;
+    let mut ok = unsafe { Thread32First(snap, &raw mut entry) };
+    while ok != 0 {
+        if entry.th32OwnerProcessID == pid {
+            let h_thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+            if h_thread != 0 {
+                let _thread_guard = HandleGuard(h_thread);
+                let prev = unsafe { ResumeThread(h_thread) };
+                if prev != u32::MAX {
+                    resumed_any = true;
+                }
+            }
+        }
+        ok = unsafe { Thread32Next(snap, &raw mut entry) };
+    }
+
+    if resumed_any {
+        Ok(())
+    } else {
+        Err("子プロセスの初期スレッド再開に失敗しました。".to_string())
+    }
+}
+
 pub fn run_command_with_timeout(
     exe: &Path,
     args: &[&str],
@@ -131,7 +170,7 @@ pub fn run_command_with_timeout(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
         .spawn()
         .map_err(|e| format!("{} の起動に失敗しました: {e}", exe.display()))?;
 
@@ -141,6 +180,13 @@ pub fn run_command_with_timeout(
         unsafe {
             AssignProcessToJobObject(job.0, proc_handle);
         }
+    }
+
+    if let Err(err) = resume_process_threads(child.id()) {
+        drop(job);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err);
     }
 
     let stdout_pipe = child.stdout.take();
@@ -177,6 +223,8 @@ pub fn run_command_with_timeout(
             drop(job);
             let _ = child.kill();
             let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
             return Err(format!(
                 "{} が制限時間（{}秒）内に完了しませんでした。",
                 exe.display(),
@@ -187,6 +235,8 @@ pub fn run_command_with_timeout(
             drop(job);
             let _ = child.kill();
             let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
             return Err(format!(
                 "プロセス待機エラー: {}",
                 std::io::Error::last_os_error()
@@ -256,7 +306,13 @@ pub fn execute_refresh_cache_worker(cache_path: &Path) -> Result<(), String> {
     let models_out = run_command_with_timeout(&agy_exe, &["models"], REFRESH_TIMEOUT_MS)?;
     let entries = parse_models_tsv(&models_out);
     if entries.is_empty() {
-        return Err("agy models から有効なモデル一覧を取得できませんでした。".to_string());
+        let snippet = truncate_first_line(&models_out, 80);
+        if snippet.is_empty() {
+            return Err("agy models から有効なモデル一覧を取得できませんでした。".to_string());
+        }
+        return Err(format!(
+            "agy models から有効なモデル一覧を取得できませんでした（出力先頭: {snippet}）。"
+        ));
     }
 
     let help_out = run_command_with_timeout(&agy_exe, &["--help"], 10_000).unwrap_or_default();
@@ -407,4 +463,21 @@ fn fetch_quota_sync() -> Result<QuotaReport, String> {
         QUOTA_TIMEOUT_MS,
     )?;
     parse_usage_json(&out, current_unix_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_run_command_with_timeout_success_and_timeout() {
+        let cmd = find_executable("cmd.exe").expect("cmd.exe should exist on Windows");
+        let out = run_command_with_timeout(&cmd, &["/C", "echo", "agy_ok"], 5_000)
+            .expect("cmd echo should succeed");
+        assert!(out.contains("agy_ok"), "unexpected stdout: {out}");
+
+        let err = run_command_with_timeout(&cmd, &["/C", "ping", "-n", "5", "127.0.0.1"], 150)
+            .expect_err("long ping should time out");
+        assert!(err.contains("制限時間"), "unexpected error: {err}");
+    }
 }

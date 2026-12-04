@@ -3,6 +3,7 @@ use crate::command::{LaunchSpec, build_preview_command, validate_workspace_str};
 use crate::config::{AppConfig, DataPaths, atomic_write_file};
 use crate::gui::controls::ControlHandles;
 use crate::gui::ffi::HFONT;
+use crate::gui::theme::{QuotaTone, classify_quota_tone};
 use crate::quota::{QuotaReport, format_quota_for_model, min_remaining_pct_for_model};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,13 +306,23 @@ impl AppState {
             QuotaState::Loading => "残量を取得中...".to_string(),
             QuotaState::Failed(reason) => {
                 if reason.trim().is_empty() {
-                    "残量を取得できませんでした（「更新」で再取得できます）".to_string()
+                    "[エラー] 残量を取得できませんでした（「更新」で再取得できます）".to_string()
                 } else {
-                    format!("残量を取得できませんでした（{reason}）—「更新」で再取得できます")
+                    format!(
+                        "[エラー] 残量を取得できませんでした（{reason}）—「更新」で再取得できます"
+                    )
                 }
             }
             QuotaState::Loaded(report) => match self.current_model() {
-                Some(m) => format_quota_for_model(report, &m.base_id, &m.base_name),
+                Some(m) => {
+                    let body = format_quota_for_model(report, &m.base_id, &m.base_name);
+                    let min_pct = min_remaining_pct_for_model(report, &m.base_id, &m.base_name);
+                    match classify_quota_tone(min_pct, false) {
+                        QuotaTone::Danger => format!("[残量低下] {body}"),
+                        QuotaTone::Warning => format!("[残量注意] {body}"),
+                        QuotaTone::Normal => body,
+                    }
+                }
                 None => "モデルが選択されていません".to_string(),
             },
         }
@@ -446,5 +457,55 @@ mod tests {
         assert!(state.build_copy_command("C:\\bad\npath").is_err());
         assert!(state.has_preview_error("C:\\bad\npath"));
         assert!(state.build_copy_command("").is_ok());
+    }
+
+    #[test]
+    fn test_quota_text_includes_accessible_status_labels() {
+        use crate::quota::{QuotaBucket, QuotaReport};
+
+        let mut state = AppState::new(
+            AppConfig::default(),
+            Catalog::fallback(),
+            DataPaths {
+                config_path: std::path::PathBuf::from("a"),
+                cache_path: std::path::PathBuf::from("b"),
+                using_fallback_dir: true,
+            },
+        );
+        state.quota_state = QuotaState::Failed("timeout".to_string());
+        assert!(state.format_current_quota_text().starts_with("[エラー] "));
+
+        state.quota_state = QuotaState::Loaded(QuotaReport {
+            buckets: vec![QuotaBucket {
+                group_name: "Gemini Models".to_string(),
+                window_label: "5時間".to_string(),
+                remaining_pct: "15%".to_string(),
+                reset_utc: String::new(),
+            }],
+            fetched_at_unix: 0,
+        });
+        assert!(state.format_current_quota_text().starts_with("[残量低下] "));
+
+        state.quota_state = QuotaState::Loaded(QuotaReport {
+            buckets: vec![QuotaBucket {
+                group_name: "Gemini Models".to_string(),
+                window_label: "5時間".to_string(),
+                remaining_pct: "35%".to_string(),
+                reset_utc: String::new(),
+            }],
+            fetched_at_unix: 0,
+        });
+        assert!(state.format_current_quota_text().starts_with("[残量注意] "));
+
+        state.quota_state = QuotaState::Loaded(QuotaReport {
+            buckets: vec![QuotaBucket {
+                group_name: "Gemini Models".to_string(),
+                window_label: "5時間".to_string(),
+                remaining_pct: "85%".to_string(),
+                reset_utc: String::new(),
+            }],
+            fetched_at_unix: 0,
+        });
+        assert!(!state.format_current_quota_text().starts_with('['));
     }
 }

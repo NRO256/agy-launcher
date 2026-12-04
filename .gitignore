@@ -12,4 +12,4 @@ credentials.json
 *.log
 *.bak
 x_post.txt
-
+/docs/

@@ -57,7 +57,21 @@ pub fn parse_usage_json(raw_json: &str, fetched_at_unix: u64) -> Result<QuotaRep
     }
 
     if buckets.is_empty() {
-        return Err("usage 出力から有効な残量データを抽出できませんでした。".to_string());
+        let first_line = response
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        let mut snippet: String = first_line.chars().take(80).collect();
+        if first_line.chars().count() > 80 {
+            snippet.push_str("...");
+        }
+        if snippet.is_empty() {
+            return Err("usage 出力から有効な残量データを抽出できませんでした。".to_string());
+        }
+        return Err(format!(
+            "usage 出力から有効な残量データを抽出できませんでした（応答先頭: {snippet}）。"
+        ));
     }
 
     Ok(QuotaReport {
@@ -298,8 +312,53 @@ fn parse_tz_offset_minutes(tz: &str) -> Option<i32> {
     Some(sign * (hh * 60 + mm))
 }
 
-/// ISO8601 日時文字列（UTC や `+HH:MM` / `-HH:MM` 等）を日本標準時（UTC+9）の短い表記に変換する。
-pub fn format_reset_jst_short(reset_iso: &str) -> Option<String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UtcDateTime {
+    year: u32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+}
+
+fn shift_minutes(mut dt: UtcDateTime, delta_mins: i32) -> UtcDateTime {
+    let total_mins = (dt.hour as i32) * 60 + (dt.minute as i32) + delta_mins;
+    let mut day_shift = total_mins.div_euclid(1440);
+    let new_total = total_mins.rem_euclid(1440);
+    dt.hour = (new_total / 60) as u32;
+    dt.minute = (new_total % 60) as u32;
+
+    while day_shift > 0 {
+        dt.day += 1;
+        if dt.day > days_in_month(dt.year, dt.month) {
+            dt.day = 1;
+            dt.month += 1;
+            if dt.month > 12 {
+                dt.month = 1;
+                dt.year += 1;
+            }
+        }
+        day_shift -= 1;
+    }
+    while day_shift < 0 {
+        if dt.day > 1 {
+            dt.day -= 1;
+        } else {
+            if dt.month == 1 {
+                dt.month = 12;
+                dt.year = dt.year.saturating_sub(1);
+            } else {
+                dt.month -= 1;
+            }
+            dt.day = days_in_month(dt.year, dt.month);
+        }
+        day_shift += 1;
+    }
+    dt
+}
+
+fn parse_iso_to_utc(reset_iso: &str) -> Option<UtcDateTime> {
     let trimmed = reset_iso.trim();
     let bytes = trimmed.as_bytes();
     if bytes.len() < 17
@@ -311,9 +370,9 @@ pub fn format_reset_jst_short(reset_iso: &str) -> Option<String> {
         return None;
     }
 
-    let mut year: u32 = trimmed.get(0..4)?.parse().ok()?;
-    let mut month: u32 = trimmed.get(5..7)?.parse().ok()?;
-    let mut day: u32 = trimmed.get(8..10)?.parse().ok()?;
+    let year: u32 = trimmed.get(0..4)?.parse().ok()?;
+    let month: u32 = trimmed.get(5..7)?.parse().ok()?;
+    let day: u32 = trimmed.get(8..10)?.parse().ok()?;
     let hour: u32 = trimmed.get(11..13)?.parse().ok()?;
     let minute: u32 = trimmed.get(14..16)?.parse().ok()?;
 
@@ -322,6 +381,7 @@ pub fn format_reset_jst_short(reset_iso: &str) -> Option<String> {
         return None;
     }
 
+    let mut second: u32 = 0;
     let mut rest = &trimmed[16..];
     if let Some(after_colon) = rest.strip_prefix(':') {
         let sec_str = after_colon.get(0..2)?;
@@ -329,6 +389,7 @@ pub fn format_reset_jst_short(reset_iso: &str) -> Option<String> {
         if sec > 60 {
             return None;
         }
+        second = sec.min(59);
         rest = &after_colon[2..];
         if let Some(after_dot) = rest.strip_prefix('.') {
             let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
@@ -340,42 +401,56 @@ pub fn format_reset_jst_short(reset_iso: &str) -> Option<String> {
     }
 
     let offset_mins = parse_tz_offset_minutes(rest)?;
-    let delta_mins = 9 * 60 - offset_mins;
-    let total_mins = (hour as i32) * 60 + (minute as i32) + delta_mins;
-    let mut day_shift = total_mins.div_euclid(1440);
-    let new_total = total_mins.rem_euclid(1440);
-    let new_hour = (new_total / 60) as u32;
-    let new_minute = (new_total % 60) as u32;
+    Some(shift_minutes(
+        UtcDateTime {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+        },
+        -offset_mins,
+    ))
+}
 
-    while day_shift > 0 {
-        day += 1;
-        if day > days_in_month(year, month) {
-            day = 1;
-            month += 1;
-            if month > 12 {
-                month = 1;
-                year += 1;
-            }
-        }
-        day_shift -= 1;
+/// ISO8601 日時文字列（UTC や `+HH:MM` / `-HH:MM` 等）を OS のローカルタイムゾーンの短い表記に変換する。
+pub fn format_reset_local_short(reset_iso: &str) -> Option<String> {
+    let utc = parse_iso_to_utc(reset_iso)?;
+    let utc_st = crate::gui::ffi::SYSTEMTIME {
+        wYear: u16::try_from(utc.year).ok()?,
+        wMonth: utc.month as u16,
+        wDayOfWeek: 0,
+        wDay: utc.day as u16,
+        wHour: utc.hour as u16,
+        wMinute: utc.minute as u16,
+        wSecond: utc.second as u16,
+        wMilliseconds: 0,
+    };
+    let mut local_st = crate::gui::ffi::SYSTEMTIME::default();
+    let ok = unsafe {
+        crate::gui::ffi::SystemTimeToTzSpecificLocalTime(
+            std::ptr::null(),
+            &raw const utc_st,
+            &raw mut local_st,
+        )
+    };
+    if ok == 0 {
+        return None;
     }
-    while day_shift < 0 {
-        if day > 1 {
-            day -= 1;
-        } else {
-            if month == 1 {
-                month = 12;
-                year = year.saturating_sub(1);
-            } else {
-                month -= 1;
-            }
-            day = days_in_month(year, month);
-        }
-        day_shift += 1;
-    }
-
     Some(format!(
-        "{month:02}/{day:02} {new_hour:02}:{new_minute:02}リセット"
+        "{:02}/{:02} {:02}:{:02}リセット",
+        local_st.wMonth, local_st.wDay, local_st.wHour, local_st.wMinute
+    ))
+}
+
+/// ISO8601 日時文字列（UTC や `+HH:MM` / `-HH:MM` 等）を日本標準時（UTC+9）の短い表記に変換する。
+pub fn format_reset_jst_short(reset_iso: &str) -> Option<String> {
+    let utc = parse_iso_to_utc(reset_iso)?;
+    let jst = shift_minutes(utc, 9 * 60);
+    Some(format!(
+        "{:02}/{:02} {:02}:{:02}リセット",
+        jst.month, jst.day, jst.hour, jst.minute
     ))
 }
 
@@ -548,7 +623,7 @@ pub fn format_quota_for_model(report: &QuotaReport, base_id: &str, base_name: &s
         if idx > 0 {
             summary.push_str(" / ");
         }
-        if let Some(reset_label) = format_reset_jst_short(&bucket.reset_utc) {
+        if let Some(reset_label) = format_reset_local_short(&bucket.reset_utc) {
             let _ = write!(
                 summary,
                 "{}残り: {} ({})",
@@ -716,5 +791,44 @@ mod tests {
             min_remaining_pct_for_model(&report, "gemini-4-hydrogen-low", "Gemini 4 Hydrogen"),
             Some(80)
         );
+    }
+
+    #[test]
+    fn test_format_reset_local_short_valid_and_invalid() {
+        let formatted = format_reset_local_short("2026-11-24T06:00:00Z")
+            .expect("valid UTC timestamp should format in OS local timezone");
+        assert!(formatted.ends_with("リセット"), "unexpected: {formatted}");
+        assert_eq!(formatted.len(), "11/24 15:00リセット".len());
+        assert_eq!(format_reset_local_short("invalid"), None);
+    }
+
+    #[test]
+    fn test_json_parser_edge_and_malformed_cases() {
+        // ネスト・巨大数値・真偽値・null をスキップしてトップレベルの response を抽出
+        let complex = r#"{"meta":{"deep":{"arr":[1,2,{"k":"v"}]}},"big":-999999999999999999,"flag":true,"empty":null,"status":"SUCCESS","response":"Gemini Models\t5h\t90%\t2026-11-24T06:00:00Z"}"#;
+        let report = parse_usage_json(complex, 1).expect("should skip complex leading fields");
+        assert_eq!(report.buckets.len(), 1);
+
+        // 不正サロゲートペア（単独上位・単独下位）は置換文字 U+FFFD に安全デコードされパニックしない
+        let bad_surrogate =
+            r#"{"status":"SUCCESS","response":"Gemini Models\t5h\t80%\uD800\uDC00"}"#;
+        assert!(parse_usage_json(bad_surrogate, 1).is_ok());
+        let lone_high = r#"{"status":"SUCCESS","response":"G\uD800\t5h\t80%"}"#;
+        let r_high = parse_usage_json(lone_high, 1).expect("lone high surrogate should not panic");
+        assert!(r_high.buckets[0].group_name.contains('\u{FFFD}'));
+
+        // response 欠損
+        assert!(parse_usage_json(r#"{"status":"SUCCESS"}"#, 1).is_err());
+
+        // 未閉鎖エスケープ・途切れ JSON
+        assert!(parse_usage_json(r#"{"status":"SUCCESS","response":"abc\"#, 1).is_err());
+
+        // 有効な行がない場合は応答先頭を含む診断エラーを返す
+        let err = parse_usage_json(
+            r#"{"status":"SUCCESS","response":"unexpected format line"}"#,
+            1,
+        )
+        .expect_err("unparseable response should fail with snippet");
+        assert!(err.contains("unexpected format line"), "err: {err}");
     }
 }

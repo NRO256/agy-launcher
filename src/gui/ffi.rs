@@ -188,12 +188,16 @@ pub(crate) const DEFAULT_PITCH: u8 = 0;
 // Process / Mutex / Job Object
 pub(crate) const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
 pub(crate) const CREATE_NEW_CONSOLE: DWORD = 0x0000_0010;
+pub(crate) const CREATE_SUSPENDED: DWORD = 0x0000_0004;
 pub(crate) const ERROR_ALREADY_EXISTS: DWORD = 183;
 pub(crate) const WAIT_OBJECT_0: DWORD = 0;
 pub(crate) const WAIT_ABANDONED: DWORD = 0x0000_0080;
 pub(crate) const WAIT_TIMEOUT: DWORD = 0x0000_0102;
 pub(crate) const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
 pub(crate) const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: DWORD = 0x0000_2000;
+pub(crate) const TH32CS_SNAPTHREAD: DWORD = 0x0000_0004;
+pub(crate) const THREAD_SUSPEND_RESUME: DWORD = 0x0002;
+pub(crate) const INVALID_HANDLE_VALUE: HANDLE = -1isize;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -397,6 +401,31 @@ pub(crate) struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SYSTEMTIME {
+    pub wYear: u16,
+    pub wMonth: u16,
+    pub wDayOfWeek: u16,
+    pub wDay: u16,
+    pub wHour: u16,
+    pub wMinute: u16,
+    pub wSecond: u16,
+    pub wMilliseconds: u16,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct THREADENTRY32 {
+    pub dwSize: DWORD,
+    pub cntUsage: DWORD,
+    pub th32ThreadID: DWORD,
+    pub th32OwnerProcessID: DWORD,
+    pub tpBasePri: i32,
+    pub tpDeltaPri: i32,
+    pub dwFlags: DWORD,
+}
+
+#[repr(C)]
 pub(crate) struct IFileOpenDialog {
     pub lpVtbl: *const IFileOpenDialogVtbl,
 }
@@ -578,6 +607,20 @@ unsafe extern "system" {
         cbJobObjectInformationLength: DWORD,
     ) -> BOOL;
     pub(crate) fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) -> BOOL;
+    pub(crate) fn CreateToolhelp32Snapshot(dwFlags: DWORD, th32ProcessID: DWORD) -> HANDLE;
+    pub(crate) fn Thread32First(hSnapshot: HANDLE, lpte: *mut THREADENTRY32) -> BOOL;
+    pub(crate) fn Thread32Next(hSnapshot: HANDLE, lpte: *mut THREADENTRY32) -> BOOL;
+    pub(crate) fn OpenThread(
+        dwDesiredAccess: DWORD,
+        bInheritHandle: BOOL,
+        dwThreadId: DWORD,
+    ) -> HANDLE;
+    pub(crate) fn ResumeThread(hThread: HANDLE) -> DWORD;
+    pub(crate) fn SystemTimeToTzSpecificLocalTime(
+        lpTimeZoneInformation: *const std::ffi::c_void,
+        lpUniversalTime: *const SYSTEMTIME,
+        lpLocalTime: *mut SYSTEMTIME,
+    ) -> BOOL;
 }
 
 #[link(name = "gdi32")]
@@ -639,4 +682,33 @@ unsafe extern "system" {
         riid: *const GUID,
         ppv: *mut *mut std::ffi::c_void,
     ) -> i32;
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod tests {
+    use super::*;
+    use std::mem::{align_of, size_of};
+
+    #[test]
+    fn test_win32_ffi_struct_layouts_x64() {
+        assert_eq!(size_of::<POINT>(), 8);
+        assert_eq!(size_of::<RECT>(), 16);
+        assert_eq!(size_of::<SYSTEMTIME>(), 16);
+        assert_eq!(size_of::<COPYDATASTRUCT>(), 24);
+        assert_eq!(size_of::<MINMAXINFO>(), 40);
+        assert_eq!(size_of::<MONITORINFO>(), 40);
+        assert_eq!(size_of::<WNDCLASSEXW>(), 80);
+        assert_eq!(size_of::<INITCOMMONCONTROLSEX>(), 8);
+        assert_eq!(size_of::<JOBOBJECT_BASIC_LIMIT_INFORMATION>(), 64);
+        assert_eq!(size_of::<IO_COUNTERS>(), 48);
+        assert_eq!(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(), 144);
+        assert_eq!(size_of::<THREADENTRY32>(), 28);
+        assert_eq!(size_of::<COMBOBOXINFO>(), 64);
+        assert_eq!(size_of::<LOGFONTW>(), 92);
+
+        assert_eq!(align_of::<COPYDATASTRUCT>(), 8);
+        assert_eq!(align_of::<WNDCLASSEXW>(), 8);
+        assert_eq!(align_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(), 8);
+        assert_eq!(align_of::<COMBOBOXINFO>(), 8);
+    }
 }

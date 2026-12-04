@@ -1,4 +1,4 @@
-# agy-launcher v0.3.0 - README
+# agy-launcher v0.3.1 - README
 
 - Antigravity CLI (agy) Windows 11 GUI Launcher
 
@@ -101,6 +101,6 @@ agy を起動できる軽量ランチャーです。
 
 ## 7. 作者・ライセンス
 - 作者: NRO / Antigravity
-- バージョン: 0.3.0
+- バージョン: 0.3.1
 - ライセンス: MIT
 ---

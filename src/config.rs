@@ -42,15 +42,22 @@ pub struct DataPaths {
 }
 
 pub fn resolve_data_paths() -> DataPaths {
-    if let Ok(exe_path) = std::env::current_exe()
-        && let Some(exe_dir) = exe_path.parent()
-        && is_dir_writable(exe_dir)
-    {
-        return DataPaths {
-            config_path: exe_dir.join("agy-launcher.ini"),
-            cache_path: exe_dir.join("agy-models.cache"),
-            using_fallback_dir: false,
-        };
+    let exe_path = std::env::current_exe().ok();
+    let exe_dir = exe_path.as_deref().and_then(Path::parent);
+    resolve_data_paths_for_dir(exe_dir)
+}
+
+pub(crate) fn resolve_data_paths_for_dir(exe_dir: Option<&Path>) -> DataPaths {
+    if let Some(dir) = exe_dir {
+        let has_portable_marker =
+            dir.join("agy-launcher.ini").is_file() || dir.join("portable.txt").is_file();
+        if has_portable_marker || is_dir_writable(dir) {
+            return DataPaths {
+                config_path: dir.join("agy-launcher.ini"),
+                cache_path: dir.join("agy-models.cache"),
+                using_fallback_dir: false,
+            };
+        }
     }
 
     let local_app_data = std::env::var_os("LOCALAPPDATA")
@@ -275,5 +282,21 @@ mod tests {
         let ini = "workspace_0=C:\\Work\\alpha\\\nworkspace_1=C:\\Work\\alpha\n";
         let loaded = deserialize_ini(ini);
         assert_eq!(loaded.workspaces, vec![r"C:\Work\alpha"]);
+    }
+
+    #[test]
+    fn test_resolve_data_paths_prefers_portable_marker() {
+        let dir =
+            std::env::temp_dir().join(format!("agy_launcher_portable_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        std::fs::write(dir.join("portable.txt"), "").expect("create portable marker");
+
+        let paths = resolve_data_paths_for_dir(Some(&dir));
+        assert!(!paths.using_fallback_dir);
+        assert_eq!(paths.config_path, dir.join("agy-launcher.ini"));
+        assert_eq!(paths.cache_path, dir.join("agy-models.cache"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
