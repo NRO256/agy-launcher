@@ -1,0 +1,316 @@
+#![allow(clippy::upper_case_acronyms)]
+#![allow(non_snake_case)]
+
+use std::ptr::null_mut;
+
+pub(crate) type HWND = isize;
+pub(crate) type HINSTANCE = isize;
+pub(crate) type HFONT = isize;
+pub(crate) type HICON = isize;
+pub(crate) type HCURSOR = isize;
+pub(crate) type HBRUSH = isize;
+pub(crate) type HMENU = isize;
+pub(crate) type HDC = isize;
+pub(crate) type HMONITOR = isize;
+pub(crate) type WPARAM = usize;
+pub(crate) type LPARAM = isize;
+pub(crate) type LRESULT = isize;
+pub(crate) type BOOL = i32;
+pub(crate) type UINT = u32;
+pub(crate) type DWORD = u32;
+pub(crate) type HANDLE = isize;
+
+#[repr(C)]
+pub(crate) struct GUID {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct POINT {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RECT {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct MINMAXINFO {
+    pub ptReserved: POINT,
+    pub ptMaxSize: POINT,
+    pub ptMaxPosition: POINT,
+    pub ptMinTrackSize: POINT,
+    pub ptMaxTrackSize: POINT,
+}
+
+#[repr(C)]
+pub(crate) struct COPYDATASTRUCT {
+    pub dwData: usize,
+    pub cbData: DWORD,
+    pub lpData: *mut std::ffi::c_void,
+}
+
+#[repr(C)]
+pub(crate) struct HIGHCONTRASTW {
+    pub cbSize: UINT,
+    pub dwFlags: DWORD,
+    pub lpszDefaultScheme: *mut u16,
+}
+
+impl Default for HIGHCONTRASTW {
+    fn default() -> Self {
+        Self {
+            cbSize: std::mem::size_of::<Self>() as UINT,
+            dwFlags: 0,
+            lpszDefaultScheme: null_mut(),
+        }
+    }
+}
+
+#[repr(C)]
+pub(crate) struct MONITORINFO {
+    pub cbSize: DWORD,
+    pub rcMonitor: RECT,
+    pub rcWork: RECT,
+    pub dwFlags: DWORD,
+}
+
+impl Default for MONITORINFO {
+    fn default() -> Self {
+        Self {
+            cbSize: std::mem::size_of::<Self>() as DWORD,
+            rcMonitor: RECT::default(),
+            rcWork: RECT::default(),
+            dwFlags: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct MSG {
+    pub hwnd: HWND,
+    pub message: UINT,
+    pub wParam: WPARAM,
+    pub lParam: LPARAM,
+    pub time: DWORD,
+    pub pt: POINT,
+}
+
+#[repr(C)]
+pub(crate) struct WNDCLASSEXW {
+    pub cbSize: UINT,
+    pub style: UINT,
+    pub lpfnWndProc: Option<unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT>,
+    pub cbClsExtra: i32,
+    pub cbWndExtra: i32,
+    pub hInstance: HINSTANCE,
+    pub hIcon: HICON,
+    pub hCursor: HCURSOR,
+    pub hbrBackground: HBRUSH,
+    pub lpszMenuName: *const u16,
+    pub lpszClassName: *const u16,
+    pub hIconSm: HICON,
+}
+
+impl Default for WNDCLASSEXW {
+    fn default() -> Self {
+        Self {
+            cbSize: std::mem::size_of::<Self>() as UINT,
+            style: 0,
+            lpfnWndProc: None,
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: 0,
+            hIcon: 0,
+            hCursor: 0,
+            hbrBackground: 0,
+            lpszMenuName: null_mut(),
+            lpszClassName: null_mut(),
+            hIconSm: 0,
+        }
+    }
+}
+
+#[repr(C)]
+pub(crate) struct INITCOMMONCONTROLSEX {
+    pub dwSize: DWORD,
+    pub dwICC: DWORD,
+}
+
+#[repr(C)]
+pub(crate) struct COMBOBOXINFO {
+    pub cbSize: DWORD,
+    pub rcItem: RECT,
+    pub rcButton: RECT,
+    pub stateButton: DWORD,
+    pub hwndCombo: HWND,
+    pub hwndItem: HWND,
+    pub hwndList: HWND,
+}
+
+impl Default for COMBOBOXINFO {
+    fn default() -> Self {
+        Self {
+            cbSize: std::mem::size_of::<Self>() as DWORD,
+            rcItem: RECT::default(),
+            rcButton: RECT::default(),
+            stateButton: 0,
+            hwndCombo: 0,
+            hwndItem: 0,
+            hwndList: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct LOGFONTW {
+    pub lfHeight: i32,
+    pub lfWidth: i32,
+    pub lfEscapement: i32,
+    pub lfOrientation: i32,
+    pub lfWeight: i32,
+    pub lfItalic: u8,
+    pub lfUnderline: u8,
+    pub lfStrikeOut: u8,
+    pub lfCharSet: u8,
+    pub lfOutPrecision: u8,
+    pub lfClipPrecision: u8,
+    pub lfQuality: u8,
+    pub lfPitchAndFamily: u8,
+    pub lfFaceName: [u16; 32],
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+    pub PerProcessUserTimeLimit: i64,
+    pub PerJobUserTimeLimit: i64,
+    pub LimitFlags: DWORD,
+    pub MinimumWorkingSetSize: usize,
+    pub MaximumWorkingSetSize: usize,
+    pub ActiveProcessLimit: DWORD,
+    pub Affinity: usize,
+    pub PriorityClass: DWORD,
+    pub SchedulingClass: DWORD,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct IO_COUNTERS {
+    pub ReadOperationCount: u64,
+    pub WriteOperationCount: u64,
+    pub OtherOperationCount: u64,
+    pub ReadTransferCount: u64,
+    pub WriteTransferCount: u64,
+    pub OtherTransferCount: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+    pub BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION,
+    pub IoInfo: IO_COUNTERS,
+    pub ProcessMemoryLimit: usize,
+    pub JobMemoryLimit: usize,
+    pub PeakProcessMemoryUsed: usize,
+    pub PeakJobMemoryUsed: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SYSTEMTIME {
+    pub wYear: u16,
+    pub wMonth: u16,
+    pub wDayOfWeek: u16,
+    pub wDay: u16,
+    pub wHour: u16,
+    pub wMinute: u16,
+    pub wSecond: u16,
+    pub wMilliseconds: u16,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct THREADENTRY32 {
+    pub dwSize: DWORD,
+    pub cntUsage: DWORD,
+    pub th32ThreadID: DWORD,
+    pub th32OwnerProcessID: DWORD,
+    pub tpBasePri: i32,
+    pub tpDeltaPri: i32,
+    pub dwFlags: DWORD,
+}
+
+#[repr(C)]
+pub(crate) struct IFileOpenDialog {
+    pub lpVtbl: *const IFileOpenDialogVtbl,
+}
+
+#[repr(C)]
+pub(crate) struct IFileOpenDialogVtbl {
+    // IUnknown
+    pub QueryInterface: *const std::ffi::c_void,
+    pub AddRef: *const std::ffi::c_void,
+    pub Release: unsafe extern "system" fn(this: *mut std::ffi::c_void) -> u32,
+    // IModalWindow
+    pub Show: unsafe extern "system" fn(this: *mut std::ffi::c_void, hwndOwner: HWND) -> i32,
+    // IFileDialog
+    pub SetFileTypes: *const std::ffi::c_void,
+    pub SetFileTypeIndex: *const std::ffi::c_void,
+    pub GetFileTypeIndex: *const std::ffi::c_void,
+    pub Advise: *const std::ffi::c_void,
+    pub Unadvise: *const std::ffi::c_void,
+    pub SetOptions: unsafe extern "system" fn(this: *mut std::ffi::c_void, fos: DWORD) -> i32,
+    pub GetOptions: unsafe extern "system" fn(this: *mut std::ffi::c_void, pfos: *mut DWORD) -> i32,
+    pub SetDefaultFolder: *const std::ffi::c_void,
+    pub SetFolder:
+        unsafe extern "system" fn(this: *mut std::ffi::c_void, psi: *mut IShellItem) -> i32,
+    pub GetFolder: *const std::ffi::c_void,
+    pub GetCurrentSelection: *const std::ffi::c_void,
+    pub SetFileName: *const std::ffi::c_void,
+    pub GetFileName: *const std::ffi::c_void,
+    pub SetTitle:
+        unsafe extern "system" fn(this: *mut std::ffi::c_void, pszTitle: *const u16) -> i32,
+    pub SetOkButtonLabel: *const std::ffi::c_void,
+    pub SetFileNameLabel: *const std::ffi::c_void,
+    pub GetResult:
+        unsafe extern "system" fn(this: *mut std::ffi::c_void, ppsi: *mut *mut IShellItem) -> i32,
+    pub AddPlace: *const std::ffi::c_void,
+    pub SetDefaultExtension: *const std::ffi::c_void,
+    pub Close: *const std::ffi::c_void,
+    pub SetClientGuid: *const std::ffi::c_void,
+    pub ClearClientData: *const std::ffi::c_void,
+    pub SetFilter: *const std::ffi::c_void,
+}
+
+#[repr(C)]
+pub(crate) struct IShellItem {
+    pub lpVtbl: *const IShellItemVtbl,
+}
+
+#[repr(C)]
+pub(crate) struct IShellItemVtbl {
+    pub QueryInterface: *const std::ffi::c_void,
+    pub AddRef: *const std::ffi::c_void,
+    pub Release: unsafe extern "system" fn(this: *mut std::ffi::c_void) -> u32,
+    pub BindToHandler: *const std::ffi::c_void,
+    pub GetParent: *const std::ffi::c_void,
+    pub GetDisplayName: unsafe extern "system" fn(
+        this: *mut std::ffi::c_void,
+        sigdnName: DWORD,
+        ppszName: *mut *mut u16,
+    ) -> i32,
+}
