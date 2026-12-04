@@ -1,3 +1,4 @@
+pub(crate) mod about;
 pub(crate) mod actions;
 pub(crate) mod controls;
 pub(crate) mod ffi;
@@ -33,6 +34,34 @@ pub(crate) const fn main_window_style() -> DWORD {
         | WS_MINIMIZEBOX
         | WS_MAXIMIZEBOX
         | WS_CLIPCHILDREN
+}
+
+fn create_main_menu() -> HMENU {
+    let h_menu = unsafe { CreateMenu() };
+    if h_menu == 0 {
+        return 0;
+    }
+    let h_help = unsafe { CreatePopupMenu() };
+    if h_help == 0 {
+        unsafe {
+            DestroyMenu(h_menu);
+        }
+        return 0;
+    }
+    let about_label = to_wide("バージョン情報(&A)...");
+    let help_label = to_wide("ヘルプ(&H)");
+    let ok_item = unsafe { AppendMenuW(h_help, MF_STRING, IDM_HELP_ABOUT, about_label.as_ptr()) };
+    let ok_popup = unsafe { AppendMenuW(h_menu, MF_POPUP, h_help as usize, help_label.as_ptr()) };
+    if ok_item == 0 || ok_popup == 0 {
+        unsafe {
+            if ok_popup == 0 {
+                DestroyMenu(h_help);
+            }
+            DestroyMenu(h_menu);
+        }
+        return 0;
+    }
+    h_menu
 }
 
 fn is_key_down(vk: i32) -> bool {
@@ -155,6 +184,7 @@ pub fn run_gui() -> Result<(), String> {
         return Err("ウィンドウクラスの登録に失敗しました。".to_string());
     }
 
+    let h_menu = create_main_menu();
     let style = main_window_style();
     let sys_dpi = unsafe { GetDpiForSystem() };
     let client_w = scale_dpi(DEFAULT_CLIENT_W, sys_dpi);
@@ -166,7 +196,13 @@ pub fn run_gui() -> Result<(), String> {
         bottom: client_h,
     };
     unsafe {
-        AdjustWindowRectExForDpi(&raw mut win_rect, style, 0, 0, sys_dpi);
+        AdjustWindowRectExForDpi(
+            &raw mut win_rect,
+            style,
+            if h_menu != 0 { 1 } else { 0 },
+            0,
+            sys_dpi,
+        );
     }
     let win_w = win_rect.right - win_rect.left;
     let win_h = win_rect.bottom - win_rect.top;
@@ -183,13 +219,18 @@ pub fn run_gui() -> Result<(), String> {
             win_w,
             win_h,
             0,
-            0,
+            h_menu,
             h_inst,
             null_mut(),
         )
     };
 
     if hwnd_main == 0 {
+        if h_menu != 0 {
+            unsafe {
+                DestroyMenu(h_menu);
+            }
+        }
         destroy_ui_resources();
         APP_STATE.with(|cell| {
             let _ = cell.borrow_mut().take();
@@ -266,7 +307,13 @@ pub fn run_gui() -> Result<(), String> {
             }
         }
 
-        if unsafe { IsDialogMessageW(hwnd_main, &raw mut msg) } == 0 {
+        // Alt 単押し / F10 / Alt+H は IsDialogMessageW に横取りさせずメニューバーへ渡す
+        let is_menu_key = (matches!(msg.message, WM_SYSKEYDOWN | WM_SYSKEYUP)
+            && (msg.wParam == VK_MENU as usize || msg.wParam == VK_F10))
+            || (msg.message == WM_SYSCHAR
+                && (msg.wParam == b'h' as usize || msg.wParam == b'H' as usize));
+
+        if is_menu_key || unsafe { IsDialogMessageW(hwnd_main, &raw mut msg) } == 0 {
             unsafe {
                 TranslateMessage(&raw const msg);
                 DispatchMessageW(&raw const msg);

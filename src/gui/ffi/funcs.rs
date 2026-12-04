@@ -23,7 +23,19 @@ unsafe extern "system" {
     pub(crate) fn ShowWindow(hwnd: HWND, nCmdShow: i32) -> BOOL;
     pub(crate) fn UpdateWindow(hwnd: HWND) -> BOOL;
     pub(crate) fn DestroyWindow(hwnd: HWND) -> BOOL;
+    pub(crate) fn EnableWindow(hwnd: HWND, bEnable: BOOL) -> BOOL;
     pub(crate) fn IsWindow(hwnd: HWND) -> BOOL;
+    pub(crate) fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
+    pub(crate) fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
+    pub(crate) fn CreateMenu() -> HMENU;
+    pub(crate) fn CreatePopupMenu() -> HMENU;
+    pub(crate) fn AppendMenuW(
+        hMenu: HMENU,
+        uFlags: UINT,
+        uIDNewItem: usize,
+        lpNewItem: *const u16,
+    ) -> BOOL;
+    pub(crate) fn DestroyMenu(hMenu: HMENU) -> BOOL;
     pub(crate) fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> HWND;
     pub(crate) fn SetForegroundWindow(hwnd: HWND) -> BOOL;
     pub(crate) fn IsIconic(hwnd: HWND) -> BOOL;
@@ -57,6 +69,7 @@ unsafe extern "system" {
         bRepaint: BOOL,
     ) -> BOOL;
     pub(crate) fn GetClientRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
+    pub(crate) fn GetWindowRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
     pub(crate) fn SetFocus(hwnd: HWND) -> HWND;
     pub(crate) fn GetFocus() -> HWND;
     pub(crate) fn GetKeyState(nVirtKey: i32) -> i16;
@@ -76,6 +89,7 @@ unsafe extern "system" {
     pub(crate) fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;
     pub(crate) fn GetCursorPos(lpPoint: *mut POINT) -> BOOL;
     pub(crate) fn MonitorFromPoint(pt: POINT, dwFlags: DWORD) -> HMONITOR;
+    pub(crate) fn MonitorFromWindow(hwnd: HWND, dwFlags: DWORD) -> HMONITOR;
     pub(crate) fn GetMonitorInfoW(hMonitor: HMONITOR, lpmi: *mut MONITORINFO) -> BOOL;
     pub(crate) fn SystemParametersInfoW(
         uiAction: UINT,
@@ -217,4 +231,12 @@ unsafe extern "system" {
         riid: *const GUID,
         ppv: *mut *mut std::ffi::c_void,
     ) -> i32;
+    pub(crate) fn ShellExecuteW(
+        hwnd: HWND,
+        lpOperation: *const u16,
+        lpFile: *const u16,
+        lpParameters: *const u16,
+        lpDirectory: *const u16,
+        nShowCmd: i32,
+    ) -> HINSTANCE;
 }

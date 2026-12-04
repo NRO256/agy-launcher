@@ -33,6 +33,7 @@ pub(crate) const HRESULT_CANCELLED: i32 = 0x8007_04C7_u32 as i32;
 
 // Window styles
 pub(crate) const WS_OVERLAPPED: DWORD = 0x0000_0000;
+pub(crate) const WS_POPUP: DWORD = 0x8000_0000;
 pub(crate) const WS_CAPTION: DWORD = 0x00C0_0000;
 pub(crate) const WS_SYSMENU: DWORD = 0x0008_0000;
 pub(crate) const WS_THICKFRAME: DWORD = 0x0004_0000;
@@ -45,10 +46,19 @@ pub(crate) const WS_TABSTOP: DWORD = 0x0001_0000;
 pub(crate) const WS_GROUP: DWORD = 0x0002_0000;
 pub(crate) const WS_VSCROLL: DWORD = 0x0020_0000;
 pub(crate) const WS_BORDER: DWORD = 0x0080_0000;
+pub(crate) const WS_EX_DLGMODALFRAME: DWORD = 0x0000_0001;
+pub(crate) const WS_EX_CLIENTEDGE: DWORD = 0x0000_0200;
 
 pub(crate) const CW_USEDEFAULT: i32 = 0x8000_0000_u32 as i32;
+pub(crate) const SW_SHOWNORMAL: i32 = 1;
 pub(crate) const SW_SHOW: i32 = 5;
 pub(crate) const SW_RESTORE: i32 = 9;
+
+// Menu
+pub(crate) const MF_STRING: UINT = 0x0000;
+pub(crate) const MF_POPUP: UINT = 0x0010;
+pub(crate) const IDM_HELP_ABOUT: usize = 40001;
+pub(crate) const GWLP_USERDATA: i32 = -21;
 
 // Control styles
 pub(crate) const SS_LEFT: DWORD = 0x0000;
@@ -64,6 +74,7 @@ pub(crate) const BM_SETCHECK: UINT = 0x00F1;
 pub(crate) const BST_UNCHECKED: WPARAM = 0;
 pub(crate) const BST_CHECKED: WPARAM = 1;
 
+pub(crate) const ES_MULTILINE: DWORD = 0x0004;
 pub(crate) const ES_AUTOHSCROLL: DWORD = 0x0080;
 pub(crate) const ES_READONLY: DWORD = 0x0800;
 pub(crate) const EM_SETSEL: UINT = 0x00B1;
@@ -102,6 +113,9 @@ pub(crate) const WM_GETMINMAXINFO: UINT = 0x0024;
 pub(crate) const WM_SETFONT: UINT = 0x0030;
 pub(crate) const WM_COPYDATA: UINT = 0x004A;
 pub(crate) const WM_KEYDOWN: UINT = 0x0100;
+pub(crate) const WM_SYSKEYDOWN: UINT = 0x0104;
+pub(crate) const WM_SYSKEYUP: UINT = 0x0105;
+pub(crate) const WM_SYSCHAR: UINT = 0x0106;
 pub(crate) const WM_COMMAND: UINT = 0x0111;
 pub(crate) const WM_CTLCOLORSTATIC: UINT = 0x0138;
 pub(crate) const WM_DPICHANGED: UINT = 0x02E0;
@@ -120,6 +134,7 @@ pub(crate) const VK_MENU: i32 = 0x12;
 pub(crate) const VK_ESCAPE: usize = 0x1B;
 pub(crate) const VK_A: usize = 0x41;
 pub(crate) const VK_F5: usize = 0x74;
+pub(crate) const VK_F10: usize = 0x79;
 
 // System / Accessibility / Theme
 pub(crate) const SPI_GETHIGHCONTRAST: UINT = 0x0042;
@@ -132,8 +147,11 @@ pub(crate) const MB_OK: UINT = 0x0000_0000;
 pub(crate) const MB_YESNO: UINT = 0x0000_0004;
 pub(crate) const MB_ICONERROR: UINT = 0x0000_0010;
 pub(crate) const MB_ICONWARNING: UINT = 0x0000_0030;
+pub(crate) const MB_ICONINFORMATION: UINT = 0x0000_0040;
 pub(crate) const MB_DEFBUTTON2: UINT = 0x0000_0100;
 pub(crate) const IDYES: i32 = 6;
+pub(crate) const IDOK: usize = 1;
+pub(crate) const IDCANCEL: usize = 2;
 
 // Colors / Cursors / Icons
 pub(crate) const COLOR_BTNFACE: i32 = 15;

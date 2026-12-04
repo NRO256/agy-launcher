@@ -394,6 +394,9 @@ pub(super) fn on_command(hwnd: HWND, w_param: WPARAM) {
                 DestroyWindow(hwnd);
             }
         }
+        (IDM_HELP_ABOUT, 0) => {
+            super::about::show_about_dialog(hwnd);
+        }
         _ => {}
     }
 }

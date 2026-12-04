@@ -210,7 +210,7 @@ fn on_get_minmax_info(hwnd: HWND, l_param: LPARAM) {
         bottom: scale_dpi(MIN_CLIENT_H, dpi),
     };
     unsafe {
-        AdjustWindowRectExForDpi(&raw mut min_rect, main_window_style(), 0, 0, dpi);
+        AdjustWindowRectExForDpi(&raw mut min_rect, main_window_style(), 1, 0, dpi);
         let mmi = &mut *(l_param as *mut MINMAXINFO);
         mmi.ptMinTrackSize.x = min_rect.right - min_rect.left;
         mmi.ptMinTrackSize.y = min_rect.bottom - min_rect.top;
