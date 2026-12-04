@@ -132,6 +132,15 @@ unsafe extern "system" {
         cchWideChar: i32,
     ) -> i32;
     pub(crate) fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
+    pub(crate) fn LoadLibraryExW(
+        lpLibFileName: *const u16,
+        hFile: HANDLE,
+        dwFlags: DWORD,
+    ) -> HINSTANCE;
+    pub(crate) fn GetProcAddress(
+        hModule: HINSTANCE,
+        lpProcName: *const u8,
+    ) -> Option<unsafe extern "system" fn() -> isize>;
     pub(crate) fn GetSystemDirectoryW(lpBuffer: *mut u16, uSize: UINT) -> UINT;
     pub(crate) fn CloseHandle(hObject: HANDLE) -> BOOL;
     pub(crate) fn GetLastError() -> DWORD;
@@ -217,6 +226,12 @@ unsafe extern "system" {
         ppv: *mut *mut std::ffi::c_void,
     ) -> i32;
     pub(crate) fn CoTaskMemFree(pv: *mut std::ffi::c_void);
+}
+
+#[link(name = "oleaut32")]
+unsafe extern "system" {
+    pub(crate) fn SysAllocString(psz: *const u16) -> *const u16;
+    pub(crate) fn SysFreeString(bstrString: *const u16);
 }
 
 #[link(name = "shell32")]

@@ -38,6 +38,7 @@ pub struct AppState {
     pub preview_has_error: bool,
     pub status_text: String,
     pub quota_state: QuotaState,
+    pub quota_announce_on_complete: bool,
     pub handles: ControlHandles,
     pub h_font: HFONT,
 }
@@ -64,6 +65,7 @@ impl AppState {
             preview_has_error: false,
             status_text: String::new(),
             quota_state: QuotaState::Loading,
+            quota_announce_on_complete: false,
             handles: ControlHandles::default(),
             h_font: 0,
         };

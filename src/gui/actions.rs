@@ -21,6 +21,8 @@ use super::helpers::{
     ask_confirm_default_no, copy_text_to_clipboard, get_combo_item_text, get_window_text,
     pick_folder_dialog, set_window_text, show_error_dialog,
 };
+use super::theme::{QuotaTone, classify_quota_tone};
+use super::uia_notify::announce_uia;
 use super::wndproc::{get_handles_snapshot, invalidate_ctrl, with_state, with_state_mut};
 
 struct CatalogComboSnapshot {
@@ -104,12 +106,17 @@ fn update_quota_control() {
     }
 }
 
-pub(super) fn start_quota_fetch(hwnd: HWND) {
+pub(super) fn start_quota_fetch(hwnd: HWND, announce_on_complete: bool) {
     if spawn_quota_fetch_and_watch(hwnd) {
         with_state_mut(|s| {
             s.quota_state = QuotaState::Loading;
+            s.quota_announce_on_complete = announce_on_complete;
         });
         update_quota_control();
+    } else if announce_on_complete {
+        with_state_mut(|s| {
+            s.quota_announce_on_complete = true;
+        });
     }
 }
 
@@ -117,13 +124,29 @@ pub(super) fn on_quota_updated() {
     let Some(res) = take_latest_quota_result() else {
         return;
     };
-    with_state_mut(|s| {
+    let announce = with_state_mut(|s| {
+        let was_manual = std::mem::take(&mut s.quota_announce_on_complete);
+        let is_failed = res.is_err();
         s.quota_state = match res {
             Ok(report) => QuotaState::Loaded(report),
             Err(err) => QuotaState::Failed(truncate_first_line(&err, 80)),
         };
-    });
+        let tone = classify_quota_tone(s.current_quota_min_pct(), is_failed);
+        let should_announce = was_manual || is_failed || tone == QuotaTone::Danger;
+        if should_announce {
+            Some((
+                s.hwnd_main,
+                format!("残量: {}", s.format_current_quota_text()),
+            ))
+        } else {
+            None
+        }
+    })
+    .flatten();
     update_quota_control();
+    if let Some((hwnd_main, msg)) = announce {
+        announce_uia(hwnd_main, &msg);
+    }
 }
 
 fn sync_effort_combo_only() {
@@ -193,7 +216,10 @@ pub(super) fn on_catalog_updated(success: bool) {
                 _ => "モデル一覧: 更新に失敗したためキャッシュを使用中".to_string(),
             };
             s.set_live_status_prefix(&prefix);
-            return (false, Some((s.handles, s.status_text.clone())));
+            return (
+                false,
+                Some((s.hwnd_main, s.handles, s.status_text.clone(), prefix)),
+            );
         }
         if is_any_catalog_combo_dropped(&s.handles) {
             s.pending_catalog_reload = true;
@@ -204,9 +230,10 @@ pub(super) fn on_catalog_updated(success: bool) {
 
     match info {
         Some((true, _)) => apply_reloaded_catalog(true),
-        Some((false, Some((handles, status)))) => {
+        Some((false, Some((hwnd_main, handles, status, prefix)))) => {
             set_status_text(&handles, &status);
             invalidate_ctrl(handles.status_edit);
+            announce_uia(hwnd_main, &prefix);
         }
         _ => {}
     }
@@ -225,13 +252,19 @@ fn apply_reloaded_catalog(mark_live: bool) {
     let ui_data = with_state_mut(|s| {
         s.pending_catalog_reload = false;
         s.reload_catalog(new_catalog);
-        CatalogComboSnapshot::from_state(s, s.status_text.clone())
+        (
+            s.hwnd_main,
+            CatalogComboSnapshot::from_state(s, s.status_text.clone()),
+        )
     });
 
-    if let Some(catalog_ui) = ui_data {
+    if let Some((hwnd_main, catalog_ui)) = ui_data {
         catalog_ui.apply_to_controls();
         update_quota_control();
         update_preview_control();
+        if mark_live {
+            announce_uia(hwnd_main, "モデル一覧を最新に更新しました");
+        }
     }
 }
 
@@ -258,12 +291,13 @@ pub(super) fn on_copy_data(_hwnd: HWND, l_param: LPARAM) -> LRESULT {
     if let Some(handles) = get_handles_snapshot() {
         set_window_text(handles.ws_combo, &resolved);
         update_preview_with_ws(&handles, &resolved);
-        if let Some(status) = with_state_mut(|s| {
+        if let Some((hwnd_main, status)) = with_state_mut(|s| {
             s.set_live_status_prefix("外部引数からワークスペースを設定しました");
-            s.status_text.clone()
+            (s.hwnd_main, s.status_text.clone())
         }) {
             set_status_text(&handles, &status);
             invalidate_ctrl(handles.status_edit);
+            announce_uia(hwnd_main, "外部引数からワークスペースを設定しました");
         }
     }
     1
@@ -344,7 +378,7 @@ pub(super) fn on_command(hwnd: HWND, w_param: WPARAM) {
         }
         (IDC_MODEL_REFRESH, BN_CLICKED) => {
             start_background_refresh(hwnd);
-            start_quota_fetch(hwnd);
+            start_quota_fetch(hwnd, true);
         }
         (IDC_MODE_COMBO, CBN_SELCHANGE | CBN_SELENDCANCEL) => {
             if let Some(handles) = get_handles_snapshot()
@@ -442,6 +476,7 @@ fn on_copy_preview(hwnd: HWND) {
             }) {
                 set_status_text(&handles, &status);
                 invalidate_ctrl(handles.status_edit);
+                announce_uia(hwnd, "コマンドをクリップボードにコピーしました");
             }
         }
         Err(e) => show_error_dialog(hwnd, "コピーエラー", &e),
@@ -538,15 +573,19 @@ pub(super) fn on_drop_files(h_drop: WPARAM) {
     };
     let Some(resolved_dir) = resolve_workspace_path_input(&raw_path) else {
         if let Some(handles) = get_handles_snapshot()
-            && let Some(status) = with_state_mut(|s| {
+            && let Some((hwnd_main, status)) = with_state_mut(|s| {
                 s.set_live_status_prefix(
                     "ドロップされた項目を有効なフォルダとして認識できませんでした",
                 );
-                s.status_text.clone()
+                (s.hwnd_main, s.status_text.clone())
             })
         {
             set_status_text(&handles, &status);
             invalidate_ctrl(handles.status_edit);
+            announce_uia(
+                hwnd_main,
+                "ドロップされた項目を有効なフォルダとして認識できませんでした",
+            );
         }
         return;
     };
@@ -554,12 +593,16 @@ pub(super) fn on_drop_files(h_drop: WPARAM) {
     if let Some(handles) = get_handles_snapshot() {
         set_window_text(handles.ws_combo, &resolved_dir);
         update_preview_with_ws(&handles, &resolved_dir);
-        if let Some(status) = with_state_mut(|s| {
+        if let Some((hwnd_main, status)) = with_state_mut(|s| {
             s.set_live_status_prefix("ドロップされたフォルダをワークスペースに設定しました");
-            s.status_text.clone()
+            (s.hwnd_main, s.status_text.clone())
         }) {
             set_status_text(&handles, &status);
             invalidate_ctrl(handles.status_edit);
+            announce_uia(
+                hwnd_main,
+                "ドロップされたフォルダをワークスペースに設定しました",
+            );
         }
     }
 }

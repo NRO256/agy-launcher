@@ -206,7 +206,7 @@ fn on_create(hwnd: HWND) {
     if need_refresh {
         start_background_refresh(hwnd);
     }
-    start_quota_fetch(hwnd);
+    start_quota_fetch(hwnd, false);
 }
 
 fn on_get_minmax_info(hwnd: HWND, l_param: LPARAM) {

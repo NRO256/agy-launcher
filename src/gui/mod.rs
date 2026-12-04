@@ -4,6 +4,7 @@ pub(crate) mod controls;
 pub(crate) mod ffi;
 pub(crate) mod helpers;
 pub(crate) mod theme;
+pub(crate) mod uia_notify;
 pub(crate) mod wndproc;
 
 use std::ptr::{null, null_mut};
