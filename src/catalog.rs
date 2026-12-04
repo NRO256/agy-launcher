@@ -543,9 +543,9 @@ pub fn deserialize_cache(content: &str) -> Option<Catalog> {
 }
 
 pub fn load_catalog_from_cache(cache_path: &Path) -> Catalog {
-    match std::fs::read_to_string(cache_path) {
-        Ok(content) => deserialize_cache(&content).unwrap_or_else(Catalog::fallback),
-        Err(_) => Catalog::fallback(),
+    match crate::config::read_file_no_reparse_capped(cache_path, 2 * 1024 * 1024) {
+        Some(content) => deserialize_cache(&content).unwrap_or_else(Catalog::fallback),
+        None => Catalog::fallback(),
     }
 }
 

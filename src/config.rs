@@ -1,9 +1,14 @@
 use std::fmt::Write;
+use std::io::Read;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::command::validate_workspace_str;
-use crate::gui::ffi::MoveFileExW;
+use crate::gui::ffi::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, GetFileAttributesW,
+    INVALID_FILE_ATTRIBUTES, MoveFileExW,
+};
 use crate::gui::helpers::to_wide;
 
 const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
@@ -48,7 +53,9 @@ pub fn resolve_data_paths() -> DataPaths {
 }
 
 pub(crate) fn resolve_data_paths_for_dir(exe_dir: Option<&Path>) -> DataPaths {
-    if let Some(dir) = exe_dir {
+    if let Some(dir) = exe_dir
+        && !has_reparse_point_in_ancestors(dir)
+    {
         let has_portable_marker =
             dir.join("agy-launcher.ini").is_file() || dir.join("portable.txt").is_file();
         if has_portable_marker || is_dir_writable(dir) {
@@ -73,7 +80,30 @@ pub(crate) fn resolve_data_paths_for_dir(exe_dir: Option<&Path>) -> DataPaths {
     }
 }
 
+pub fn is_reparse_point(path: &Path) -> bool {
+    let wide = to_wide(path.as_os_str());
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+pub fn has_reparse_point_in_ancestors(path: &Path) -> bool {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        if is_reparse_point(p) {
+            return true;
+        }
+        cur = p.parent();
+    }
+    false
+}
+
 fn is_dir_writable(dir: &Path) -> bool {
+    if has_reparse_point_in_ancestors(dir) {
+        return false;
+    }
     let pid = std::process::id();
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let probe = dir.join(format!(".agy_launcher_probe_{pid}.{seq}.tmp"));
@@ -193,17 +223,47 @@ pub fn deserialize_ini(content: &str) -> AppConfig {
     cfg
 }
 
+pub(crate) fn read_file_no_reparse_capped(path: &Path, max_bytes: usize) -> Option<String> {
+    if has_reparse_point_in_ancestors(path) {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut buf = Vec::new();
+    let mut limited = file.take((max_bytes + 1) as u64);
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 pub fn load_config(path: &Path) -> AppConfig {
-    match std::fs::read_to_string(path) {
-        Ok(content) => deserialize_ini(&content),
-        Err(_) => AppConfig::default(),
+    match read_file_no_reparse_capped(path, 512 * 1024) {
+        Some(content) => deserialize_ini(&content),
+        None => AppConfig::default(),
     }
 }
 
 pub fn atomic_write_file(target: &Path, content: &str) -> Result<(), String> {
+    if has_reparse_point_in_ancestors(target) {
+        return Err(format!(
+            "保存先または親ディレクトリにリパースポイントが含まれているため拒否しました ({})",
+            target.display()
+        ));
+    }
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("ディレクトリ作成失敗 ({}): {e}", parent.display()))?;
+        if has_reparse_point_in_ancestors(parent) {
+            return Err(format!(
+                "保存先親ディレクトリがリパースポイントのため拒否しました ({})",
+                parent.display()
+            ));
+        }
     }
 
     let pid = std::process::id();

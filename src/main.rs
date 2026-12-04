@@ -3,10 +3,12 @@
 use std::io::Write;
 
 use agy_launcher_lib::config::resolve_data_paths;
-use agy_launcher_lib::gui::{run_gui, show_fatal_error};
+use agy_launcher_lib::gui::{init_dll_search_policy, run_gui, show_fatal_error};
 use agy_launcher_lib::process::execute_refresh_cache_worker;
 
 fn main() {
+    init_dll_search_policy();
+
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|a| a == "--refresh-cache") {
         let paths = resolve_data_paths();

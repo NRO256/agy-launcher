@@ -261,6 +261,12 @@ pub fn run_gui() -> Result<(), String> {
     Ok(())
 }
 
+pub fn init_dll_search_policy() {
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
 pub fn show_fatal_error(title: &str, msg: &str) {
     show_error_dialog(0, title, msg);
 }

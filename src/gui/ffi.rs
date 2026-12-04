@@ -198,6 +198,10 @@ pub(crate) const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: DWORD = 0x0000_2000;
 pub(crate) const TH32CS_SNAPTHREAD: DWORD = 0x0000_0004;
 pub(crate) const THREAD_SUSPEND_RESUME: DWORD = 0x0002;
 pub(crate) const INVALID_HANDLE_VALUE: HANDLE = -1isize;
+pub(crate) const LOAD_LIBRARY_SEARCH_SYSTEM32: DWORD = 0x0000_0800;
+pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: DWORD = 0x0000_0400;
+pub(crate) const INVALID_FILE_ATTRIBUTES: DWORD = u32::MAX;
+pub(crate) const FILE_FLAG_OPEN_REPARSE_POINT: DWORD = 0x0020_0000;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -576,6 +580,8 @@ unsafe extern "system" {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    pub(crate) fn SetDefaultDllDirectories(DirectoryFlags: DWORD) -> BOOL;
+    pub(crate) fn GetFileAttributesW(lpFileName: *const u16) -> DWORD;
     pub(crate) fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
     pub(crate) fn GetSystemDirectoryW(lpBuffer: *mut u16, uSize: UINT) -> UINT;
     pub(crate) fn CloseHandle(hObject: HANDLE) -> BOOL;
