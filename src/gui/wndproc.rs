@@ -877,23 +877,32 @@ fn on_dpi_changed(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) {
 
     let new_ui_font = create_ui_font(new_dpi);
     let new_mono_font = create_mono_font(new_dpi);
-    UI_RESOURCES.with(|cell| {
+    let (active_ui_font, active_mono_font) = UI_RESOURCES.with(|cell| {
         if let Ok(mut res) = cell.try_borrow_mut() {
-            unsafe {
+            if new_ui_font != 0 {
                 if res.h_ui_font != 0 {
-                    DeleteObject(res.h_ui_font);
+                    unsafe {
+                        DeleteObject(res.h_ui_font);
+                    }
                 }
-                if res.h_mono_font != 0 {
-                    DeleteObject(res.h_mono_font);
-                }
+                res.h_ui_font = new_ui_font;
             }
-            res.h_ui_font = new_ui_font;
-            res.h_mono_font = new_mono_font;
+            if new_mono_font != 0 {
+                if res.h_mono_font != 0 {
+                    unsafe {
+                        DeleteObject(res.h_mono_font);
+                    }
+                }
+                res.h_mono_font = new_mono_font;
+            }
+            (res.h_ui_font, res.h_mono_font)
+        } else {
+            (new_ui_font, new_mono_font)
         }
     });
 
     if let Some(handles) = get_handles_snapshot() {
-        apply_fonts(&handles, new_ui_font, new_mono_font);
+        apply_fonts(&handles, active_ui_font, active_mono_font);
         layout_controls(&handles, client_w, new_dpi);
     }
 }

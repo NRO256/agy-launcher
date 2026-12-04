@@ -137,6 +137,7 @@ pub(crate) const WM_DROPFILES: UINT = 0x0233;
 pub(crate) const WM_APP: UINT = 0x8000;
 pub(crate) const DM_GETDEFID: UINT = 0x0400;
 pub(crate) const DC_HASDEFID: LRESULT = 0x534B;
+pub(crate) const SMTO_ABORTIFHUNG: UINT = 0x0002;
 
 pub(crate) const SIZE_MINIMIZED: WPARAM = 1;
 
@@ -528,6 +529,15 @@ unsafe extern "system" {
     pub(crate) fn PostQuitMessage(nExitCode: i32);
     pub(crate) fn PostMessageW(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     pub(crate) fn SendMessageW(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+    pub(crate) fn SendMessageTimeoutW(
+        hwnd: HWND,
+        msg: UINT,
+        wParam: WPARAM,
+        lParam: LPARAM,
+        fuFlags: UINT,
+        uTimeout: UINT,
+        lpdwResult: *mut usize,
+    ) -> LRESULT;
     pub(crate) fn MoveWindow(
         hwnd: HWND,
         x: i32,

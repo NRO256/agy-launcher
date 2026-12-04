@@ -83,8 +83,17 @@ pub fn run_gui() -> Result<(), String> {
                         cbData: cb_data,
                         lpData: wide.as_ptr().cast_mut().cast::<std::ffi::c_void>(),
                     };
+                    let mut send_res: usize = 0;
                     unsafe {
-                        SendMessageW(existing, WM_COPYDATA, 0, (&raw const cds) as LPARAM);
+                        SendMessageTimeoutW(
+                            existing,
+                            WM_COPYDATA,
+                            0,
+                            (&raw const cds) as LPARAM,
+                            SMTO_ABORTIFHUNG,
+                            3_000,
+                            &raw mut send_res,
+                        );
                     }
                 }
             }
@@ -139,6 +148,9 @@ pub fn run_gui() -> Result<(), String> {
 
     if unsafe { RegisterClassExW(&raw const wc) } == 0 {
         destroy_ui_resources();
+        APP_STATE.with(|cell| {
+            let _ = cell.borrow_mut().take();
+        });
         return Err("ウィンドウクラスの登録に失敗しました。".to_string());
     }
 
@@ -178,6 +190,9 @@ pub fn run_gui() -> Result<(), String> {
 
     if hwnd_main == 0 {
         destroy_ui_resources();
+        APP_STATE.with(|cell| {
+            let _ = cell.borrow_mut().take();
+        });
         return Err("メインウィンドウの作成に失敗しました。".to_string());
     }
 
