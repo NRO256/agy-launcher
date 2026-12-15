@@ -3,6 +3,8 @@ pub(crate) mod actions;
 pub(crate) mod controls;
 pub(crate) mod ffi;
 pub(crate) mod helpers;
+pub(crate) mod plugin_actions;
+pub(crate) mod plugin_dialogs;
 pub(crate) mod theme;
 pub(crate) mod uia_notify;
 pub(crate) mod wndproc;
@@ -15,13 +17,15 @@ use crate::command::resolve_workspace_path_input;
 use crate::config::{load_config, resolve_data_paths};
 
 use controls::{
-    DEFAULT_CLIENT_H, DEFAULT_CLIENT_W, IDC_MODEL_REFRESH, find_dropped_combo_for_focus,
-    is_combo_dropped, is_ctrl_a_target,
+    DEFAULT_CLIENT_H, DEFAULT_CLIENT_W, IDC_MODEL_REFRESH, IDC_PLUGIN_REFRESH,
+    find_dropped_combo_for_focus, is_combo_dropped, is_ctrl_a_target,
 };
 use ffi::*;
-use helpers::{HandleGuard, scale_dpi, show_error_dialog, to_wide};
+use helpers::{HandleGuard, move_focus_next_tab_item, scale_dpi, show_error_dialog, to_wide};
 use theme::extract_app_icons;
-use wndproc::{APP_STATE, destroy_ui_resources, get_handles_snapshot, set_ui_icons, wnd_proc};
+use wndproc::{
+    APP_STATE, destroy_ui_resources, get_handles_snapshot, set_ui_icons, with_state, wnd_proc,
+};
 
 const WINDOW_CLASS_NAME: &str = "AgyLauncherMainWindowClass";
 const WINDOW_TITLE: &str = "agy-launcher";
@@ -142,7 +146,7 @@ pub fn run_gui() -> Result<(), String> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let icc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as DWORD,
-            dwICC: ICC_STANDARD_CLASSES | ICC_LINK_CLASS,
+            dwICC: ICC_STANDARD_CLASSES | ICC_LINK_CLASS | ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES,
         };
         InitCommonControlsEx(&raw const icc);
     }
@@ -281,13 +285,58 @@ pub fn run_gui() -> Result<(), String> {
         }
 
         if msg.message == WM_KEYDOWN
+            && msg.wParam == VK_TAB
+            && is_key_down(VK_CONTROL)
+            && !is_key_down(VK_MENU)
+            && let Some(handles) = get_handles_snapshot()
+        {
+            let next_tab = match with_state(|s| s.active_tab).unwrap_or_default() {
+                crate::app::ActiveTab::Launch => crate::app::ActiveTab::Plugins,
+                crate::app::ActiveTab::Plugins => crate::app::ActiveTab::Launch,
+            };
+            let next_idx = usize::from(next_tab == crate::app::ActiveTab::Plugins);
+            if handles.tab_ctrl != 0 {
+                unsafe {
+                    SendMessageW(handles.tab_ctrl, TCM_SETCURSEL, next_idx, 0);
+                }
+            }
+            plugin_actions::switch_active_tab(hwnd_main, next_tab, true);
+            continue;
+        }
+
+        if msg.message == WM_KEYDOWN
+            && msg.wParam == VK_TAB
+            && !is_key_down(VK_CONTROL)
+            && !is_key_down(VK_MENU)
+            && let Some(handles) = get_handles_snapshot()
+        {
+            let focus = unsafe { GetFocus() };
+            if focus != 0 && focus == handles.plugin_detail_edit {
+                move_focus_next_tab_item(hwnd_main, focus, is_key_down(VK_SHIFT));
+                continue;
+            }
+        }
+
+        if msg.message == WM_CHAR
+            && msg.wParam == 0x09
+            && let Some(handles) = get_handles_snapshot()
+            && msg.hwnd == handles.plugin_detail_edit
+        {
+            continue;
+        }
+
+        if msg.message == WM_KEYDOWN
             && msg.wParam == VK_F5
             && !is_key_down(VK_CONTROL)
             && !is_key_down(VK_MENU)
             && !is_key_down(VK_SHIFT)
         {
+            let refresh_id = match with_state(|s| s.active_tab).unwrap_or_default() {
+                crate::app::ActiveTab::Launch => IDC_MODEL_REFRESH,
+                crate::app::ActiveTab::Plugins => IDC_PLUGIN_REFRESH,
+            };
             unsafe {
-                PostMessageW(hwnd_main, WM_COMMAND, IDC_MODEL_REFRESH, 0);
+                PostMessageW(hwnd_main, WM_COMMAND, refresh_id, 0);
             }
             continue;
         }
@@ -306,6 +355,14 @@ pub fn run_gui() -> Result<(), String> {
                 }
                 continue;
             }
+        }
+
+        if msg.message == WM_CHAR
+            && msg.wParam == 0x01
+            && let Some(handles) = get_handles_snapshot()
+            && is_ctrl_a_target(&handles, msg.hwnd)
+        {
+            continue;
         }
 
         // Alt 単押し / F10 / Alt+H は IsDialogMessageW に横取りさせずメニューバーへ渡す

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use agy_launcher_lib::app::AppState;
+use agy_launcher_lib::app::{ActiveTab, AppState};
 use agy_launcher_lib::catalog::{
     CatalogSource, build_catalog, deserialize_cache, load_catalog_from_cache, parse_help_choices,
     parse_models_tsv, serialize_cache,
@@ -9,6 +9,10 @@ use agy_launcher_lib::command::{
     build_agy_args, build_pwsh_script, build_wt_args, encode_utf16le_base64,
 };
 use agy_launcher_lib::config::{AppConfig, DataPaths, atomic_write_file, load_config};
+use agy_launcher_lib::plugin::json::{parse_plugin_list_json, parse_plugin_validate_json};
+use agy_launcher_lib::plugin::validate::build_plugin_cli_args;
+use agy_launcher_lib::plugin::{PluginListState, PluginOpKind};
+use agy_launcher_lib::process::{find_executable, run_command_capture_exit};
 
 fn make_temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("agy_launcher_it_{name}_{}", std::process::id()));
@@ -109,6 +113,112 @@ gemini-pro-orchestrator-g1-pro\tOrchestrator (Argon)
     let live_cat = build_catalog(&entries, efforts, modes, 1_800_000_000, CatalogSource::Live);
     assert!(!live_cat.is_expired(1_800_000_100));
     assert!(live_cat.is_expired(1_800_050_000));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_end_to_end_plugin_parsing_validation_state_and_capture_exit() {
+    let dir = make_temp_dir("plugin_e2e");
+    let config_path = dir.join("agy-launcher.ini");
+    let cache_path = dir.join("agy-models.cache");
+    let paths = DataPaths {
+        config_path,
+        cache_path: cache_path.clone(),
+        using_fallback_dir: false,
+    };
+
+    let mut state = AppState::new(
+        AppConfig::default(),
+        load_catalog_from_cache(&cache_path),
+        paths,
+    );
+    assert_eq!(state.active_tab, ActiveTab::Launch);
+    assert_eq!(state.plugin_list_state, PluginListState::Idle);
+    assert!(!state.plugin_loaded_once);
+
+    let list_json = r#"[
+      {
+        "name": "gdocs",
+        "enabled": true,
+        "version": "0.0.10",
+        "path": "C:\\plugins\\gdocs",
+        "skills": ["gdocs"]
+      },
+      {
+        "name": "gdrive",
+        "enabled": false,
+        "version": "0.0.12",
+        "path": "C:\\plugins\\gdrive",
+        "skills": ["gdrive"],
+        "rules": ["drive-rule"]
+      }
+    ]"#;
+    let parsed = parse_plugin_list_json(list_json).expect("list json");
+    state.apply_plugin_list_result(Ok(parsed));
+    assert!(state.plugin_loaded_once);
+    assert_eq!(
+        state.selected_plugin().map(|p| p.name.as_str()),
+        Some("gdocs")
+    );
+
+    // 選択切り替え後に再取得しても選択状態が復元されること
+    state.select_plugin_by_index(Some(1));
+    assert_eq!(
+        state.selected_plugin().map(|p| p.name.as_str()),
+        Some("gdrive")
+    );
+    assert!(state.plugin_detail_text.contains("[無効]"));
+    assert!(state.plugin_detail_text.contains("drive-rule"));
+
+    let reloaded = parse_plugin_list_json(list_json).expect("reloaded list");
+    state.apply_plugin_list_result(Ok(reloaded));
+    assert_eq!(state.selected_plugin_index(), Some(1));
+
+    // validate JSON（警告あり・エラーなし）を反映して詳細テキストへ統合表示
+    let validate_json = r#"{
+      "dir": "C:\\plugins\\gdrive",
+      "manifest": "plugin.json",
+      "name": "gdrive",
+      "agentPluginsSpec": false,
+      "components": { "skills": 1, "rules": 1, "hooks": 0, "mcpServers": 0, "agents": 0, "sidecars": 0 },
+      "findings": [
+        { "severity": "warning", "file": "SKILL.md", "message": "size warning" }
+      ]
+    }"#;
+    let report = parse_plugin_validate_json(validate_json).expect("validate report");
+    state.last_validate_report = Some(report);
+    state.refresh_plugin_detail_text();
+    assert!(state.plugin_detail_text.contains("直近の検証結果:"));
+    assert!(
+        state
+            .plugin_detail_text
+            .contains("[警告] (SKILL.md) size warning")
+    );
+
+    // CLI 引数構築と入力サニタイズ
+    assert_eq!(
+        build_plugin_cli_args(PluginOpKind::Enable, "gdrive").unwrap(),
+        vec!["plugin", "enable", "gdrive"]
+    );
+    assert!(build_plugin_cli_args(PluginOpKind::Install, "--help").is_err());
+    assert!(build_plugin_cli_args(PluginOpKind::Uninstall, "../evil").is_err());
+
+    // run_command_capture_exit による非 0 終了 + stdout/stderr 回収
+    let cmd = find_executable("cmd.exe").expect("cmd.exe");
+    let out = run_command_capture_exit(
+        &cmd,
+        &[
+            "/C",
+            "echo plugin_stdout & echo plugin_stderr 1>&2 & exit /B 1",
+        ],
+        5_000,
+    )
+    .expect("capture exit");
+    assert_eq!(out.exit_code, Some(1));
+    assert!(!out.success);
+    assert!(out.stdout.contains("plugin_stdout"));
+    assert!(out.stderr.contains("plugin_stderr"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

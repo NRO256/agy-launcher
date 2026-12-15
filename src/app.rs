@@ -4,7 +4,15 @@ use crate::config::{AppConfig, DataPaths, atomic_write_file};
 use crate::gui::controls::ControlHandles;
 use crate::gui::ffi::HFONT;
 use crate::gui::theme::{QuotaTone, classify_quota_tone};
+use crate::plugin::{PluginInfo, PluginListState, PluginValidateReport};
 use crate::quota::{QuotaReport, format_quota_for_model, min_remaining_pct_for_model};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActiveTab {
+    #[default]
+    Launch,
+    Plugins,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuotaState {
@@ -41,6 +49,14 @@ pub struct AppState {
     pub quota_announce_on_complete: bool,
     pub handles: ControlHandles,
     pub h_font: HFONT,
+    pub active_tab: ActiveTab,
+    pub plugin_list_state: PluginListState,
+    pub selected_plugin_name: Option<String>,
+    pub plugin_busy: bool,
+    pub plugin_detail_text: String,
+    pub plugin_loaded_once: bool,
+    pub last_validate_report: Option<PluginValidateReport>,
+    pub modal_open: bool,
 }
 
 impl AppState {
@@ -68,6 +84,14 @@ impl AppState {
             quota_announce_on_complete: false,
             handles: ControlHandles::default(),
             h_font: 0,
+            active_tab: ActiveTab::Launch,
+            plugin_list_state: PluginListState::Idle,
+            selected_plugin_name: None,
+            plugin_busy: false,
+            plugin_detail_text: "プラグインを選択すると詳細が表示されます。".to_string(),
+            plugin_loaded_once: false,
+            last_validate_report: None,
+            modal_open: false,
         };
         state.apply_initial_selection();
         state.status_text = state.format_catalog_status();
@@ -327,6 +351,77 @@ impl AppState {
                 }
                 None => "モデルが選択されていません".to_string(),
             },
+        }
+    }
+
+    pub fn plugins(&self) -> &[PluginInfo] {
+        match &self.plugin_list_state {
+            PluginListState::Loaded(list) => list.as_slice(),
+            _ => &[],
+        }
+    }
+
+    pub fn selected_plugin_index(&self) -> Option<usize> {
+        let name = self.selected_plugin_name.as_deref()?;
+        self.plugins()
+            .iter()
+            .position(|p| p.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn selected_plugin(&self) -> Option<&PluginInfo> {
+        let idx = self.selected_plugin_index()?;
+        self.plugins().get(idx)
+    }
+
+    pub fn select_plugin_by_index(&mut self, idx: Option<usize>) {
+        self.selected_plugin_name = idx
+            .and_then(|i| self.plugins().get(i))
+            .map(|p| p.name.clone());
+        self.refresh_plugin_detail_text();
+    }
+
+    pub fn refresh_plugin_detail_text(&mut self) {
+        if let Some(plugin) = self.selected_plugin() {
+            self.plugin_detail_text = plugin.format_detail_text(self.last_validate_report.as_ref());
+            return;
+        }
+        self.plugin_detail_text = match &self.plugin_list_state {
+            PluginListState::Idle => {
+                "「プラグイン管理」タブを開くと一覧を読み込みます。".to_string()
+            }
+            PluginListState::Loading => "プラグイン一覧を読み込んでいます...".to_string(),
+            PluginListState::Failed(err) => {
+                format!("[エラー] プラグイン一覧の取得に失敗しました。\r\n{err}")
+            }
+            PluginListState::Loaded(list) if list.is_empty() => {
+                "インストール済みのプラグインはありません。\r\n「インストール...」または「インポート...」から追加できます。"
+                    .to_string()
+            }
+            PluginListState::Loaded(_) => "プラグインを選択すると詳細が表示されます。".to_string(),
+        };
+    }
+
+    pub fn apply_plugin_list_result(&mut self, res: Result<Vec<PluginInfo>, String>) {
+        self.plugin_loaded_once = true;
+        match res {
+            Ok(list) => {
+                let prev_name = self.selected_plugin_name.clone();
+                self.plugin_list_state = PluginListState::Loaded(list);
+                let restored_idx = prev_name
+                    .as_deref()
+                    .and_then(|n| {
+                        self.plugins()
+                            .iter()
+                            .position(|p| p.name.eq_ignore_ascii_case(n))
+                    })
+                    .or_else(|| (!self.plugins().is_empty()).then_some(0));
+                self.select_plugin_by_index(restored_idx);
+            }
+            Err(err) => {
+                self.plugin_list_state = PluginListState::Failed(err);
+                self.selected_plugin_name = None;
+                self.refresh_plugin_detail_text();
+            }
         }
     }
 }

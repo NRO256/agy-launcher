@@ -5,8 +5,10 @@ use std::sync::Once;
 
 use super::ffi::*;
 use super::helpers::{
-    copy_text_to_clipboard, get_window_dpi, scale_dpi, show_error_dialog, to_wide,
+    calc_modal_pos, copy_text_to_clipboard, get_window_dpi, move_focus_next_tab_item, scale_dpi,
+    show_error_dialog, to_wide,
 };
+use super::plugin_dialogs::ModalOpenGuard;
 use super::theme::create_ui_font;
 
 const ABOUT_WINDOW_CLASS: &str = "AgyLauncherAboutDialogClass";
@@ -39,42 +41,6 @@ pub(crate) fn format_about_summary_text() -> String {
 /// バージョン情報ダイアログの 4 項目目（SysLink ハイパーリンク）のマークアップを生成する。
 pub(crate) fn format_about_link_markup() -> String {
     format!("ダウンロード先: <a href=\"{APP_DOWNLOAD_URL}\">{APP_DOWNLOAD_URL}</a>")
-}
-
-fn calc_modal_pos(parent: HWND, win_w: i32, win_h: i32) -> (i32, i32) {
-    let mut parent_rc = RECT::default();
-    let has_parent_rc = parent != 0 && unsafe { GetWindowRect(parent, &raw mut parent_rc) } != 0;
-
-    let h_mon = if parent != 0 {
-        unsafe { MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST) }
-    } else {
-        0
-    };
-    let mut mi = MONITORINFO::default();
-    let has_mon = h_mon != 0 && unsafe { GetMonitorInfoW(h_mon, &raw mut mi) } != 0;
-
-    if has_parent_rc && has_mon {
-        let work = mi.rcWork;
-        let center_x = parent_rc.left + (parent_rc.right - parent_rc.left - win_w) / 2;
-        let center_y = parent_rc.top + (parent_rc.bottom - parent_rc.top - win_h) / 2;
-        let max_x = (work.right - win_w).max(work.left);
-        let max_y = (work.bottom - win_h).max(work.top);
-        return (
-            center_x.clamp(work.left, max_x),
-            center_y.clamp(work.top, max_y),
-        );
-    }
-
-    if has_mon {
-        let work = mi.rcWork;
-        let raw_x = work.left + (work.right - work.left - win_w) / 2;
-        let raw_y = work.top + (work.bottom - work.top - win_h) / 2;
-        let max_x = (work.right - win_w).max(work.left);
-        let max_y = (work.bottom - win_h).max(work.top);
-        return (raw_x.clamp(work.left, max_x), raw_y.clamp(work.top, max_y));
-    }
-
-    (CW_USEDEFAULT, CW_USEDEFAULT)
 }
 
 unsafe extern "system" fn about_wnd_proc(
@@ -219,6 +185,9 @@ impl AboutDialogCtx {
 }
 
 pub(crate) fn show_about_dialog(parent: HWND) {
+    let Some(_modal_guard) = ModalOpenGuard::acquire() else {
+        return;
+    };
     let h_inst = unsafe { GetModuleHandleW(null_mut()) };
     let class_w = to_wide(ABOUT_WINDOW_CLASS);
 
@@ -370,6 +339,19 @@ pub(crate) fn show_about_dialog(parent: HWND) {
             break;
         }
         if msg.message == WM_KEYDOWN
+            && msg.wParam == VK_TAB
+            && !super::is_key_down(VK_CONTROL)
+            && !super::is_key_down(VK_MENU)
+            && info_edit != 0
+            && unsafe { GetFocus() } == info_edit
+        {
+            move_focus_next_tab_item(dlg, info_edit, super::is_key_down(VK_SHIFT));
+            continue;
+        }
+        if msg.message == WM_CHAR && msg.wParam == 0x09 && msg.hwnd == info_edit {
+            continue;
+        }
+        if msg.message == WM_KEYDOWN
             && msg.wParam == VK_A
             && super::is_key_down(VK_CONTROL)
             && !super::is_key_down(VK_MENU)
@@ -459,8 +441,9 @@ mod tests {
 
     #[test]
     fn test_no_accelerator_conflicts_in_main_and_about_ui() {
-        let main_labels = [
-            "ヘルプ(&H)",
+        let common_labels = ["ヘルプ(&H)", "状態(&T):", "閉じる(&C)"];
+
+        let launch_labels = [
             "ワークスペース(&W):",
             "参照(&B)...",
             "モデル(&M):",
@@ -468,35 +451,75 @@ mod tests {
             "残量(&Q):",
             "推論の深さ(&E):",
             "実行モード(&P):",
-            "前回セッションを続行(&U) (--continue)",
-            "サンドボックス有効(&S) (--sandbox)",
-            "すべてのツール権限確認をスキップ(&D) (--dangerously-skip-permissions)",
-            "コマンドプレビュー(&V):",
+            "直近の会話を再開する(&U)（--continue）",
+            "サンドボックスを有効にする(&S)",
+            "すべてのツール権限確認をスキップ(&D)（毎回初期化）",
+            "実行コマンドプレビュー(&V):",
             "コピー(&Y)",
-            "状態(&T):",
-            "ターミナルで開く(&O)",
-            "閉じる(&C)",
+            "開く(&O)",
         ];
 
-        let mut seen = HashSet::new();
-        for label in main_labels {
-            let key = extract_access_key(label)
-                .unwrap_or_else(|| panic!("missing access key in: {label}"));
-            assert!(
-                seen.insert(key),
-                "duplicate main window accelerator '&{key}' in: {label}"
-            );
+        let plugin_labels = [
+            "プラグイン一覧(&L):",
+            "更新(&R)",
+            "有効化(&E)",
+            "無効化(&D)",
+            "検証(&V)",
+            "フォルダを開く(&F)",
+            "アンインストール(&U)...",
+            "インストール(&I)...",
+            "インポート(&M)...",
+            "詳細(&P):",
+        ];
+
+        for (tab_name, tab_labels) in [
+            ("launch tab", launch_labels.as_slice()),
+            ("plugin tab", plugin_labels.as_slice()),
+        ] {
+            let mut seen = HashSet::new();
+            for label in common_labels.iter().chain(tab_labels.iter()) {
+                let key = extract_access_key(label)
+                    .unwrap_or_else(|| panic!("missing access key in {tab_name}: {label}"));
+                assert!(
+                    seen.insert(key),
+                    "duplicate accelerator '&{key}' in {tab_name}: {label}"
+                );
+            }
         }
 
-        let about_buttons = ["ダウンロード先を開く(&D)", "URLコピー(&C)"];
-        let mut about_seen = HashSet::new();
-        for label in about_buttons {
-            let key = extract_access_key(label)
-                .unwrap_or_else(|| panic!("missing access key in: {label}"));
-            assert!(
-                about_seen.insert(key),
-                "duplicate about dialog accelerator '&{key}' in: {label}"
-            );
+        let dialogs: [(&str, &[&str]); 4] = [
+            ("about", &["ダウンロード先を開く(&D)", "URLコピー(&C)"]),
+            (
+                "install",
+                &[
+                    "対象（プラグイン名、plugin@marketplace、フォルダ、URL）(&T):",
+                    "フォルダ参照(&B)...",
+                    "インストール(&I)",
+                    "キャンセル(&C)",
+                ],
+            ),
+            (
+                "import",
+                &[
+                    "取り込み元（gemini、claude、またはフォルダパス）(&S):",
+                    "フォルダ参照(&B)...",
+                    "インポート(&M)",
+                    "キャンセル(&C)",
+                ],
+            ),
+            ("validate", &["コピー(&Y)"]),
+        ];
+
+        for (dlg_name, labels) in dialogs {
+            let mut seen = HashSet::new();
+            for label in labels {
+                let key = extract_access_key(label)
+                    .unwrap_or_else(|| panic!("missing access key in {dlg_name}: {label}"));
+                assert!(
+                    seen.insert(key),
+                    "duplicate {dlg_name} dialog accelerator '&{key}' in: {label}"
+                );
+            }
         }
     }
 }

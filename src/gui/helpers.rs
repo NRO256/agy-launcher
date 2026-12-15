@@ -104,6 +104,42 @@ pub(crate) fn ask_confirm_default_no(hwnd: HWND, title: &str, msg: &str) -> bool
     res == IDYES
 }
 
+pub(crate) fn calc_modal_pos(parent: HWND, win_w: i32, win_h: i32) -> (i32, i32) {
+    let mut parent_rc = RECT::default();
+    let has_parent_rc = parent != 0 && unsafe { GetWindowRect(parent, &raw mut parent_rc) } != 0;
+
+    let h_mon = if parent != 0 {
+        unsafe { MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST) }
+    } else {
+        0
+    };
+    let mut mi = MONITORINFO::default();
+    let has_mon = h_mon != 0 && unsafe { GetMonitorInfoW(h_mon, &raw mut mi) } != 0;
+
+    if has_parent_rc && has_mon {
+        let work = mi.rcWork;
+        let center_x = parent_rc.left + (parent_rc.right - parent_rc.left - win_w) / 2;
+        let center_y = parent_rc.top + (parent_rc.bottom - parent_rc.top - win_h) / 2;
+        let max_x = (work.right - win_w).max(work.left);
+        let max_y = (work.bottom - win_h).max(work.top);
+        return (
+            center_x.clamp(work.left, max_x),
+            center_y.clamp(work.top, max_y),
+        );
+    }
+
+    if has_mon {
+        let work = mi.rcWork;
+        let raw_x = work.left + (work.right - work.left - win_w) / 2;
+        let raw_y = work.top + (work.bottom - work.top - win_h) / 2;
+        let max_x = (work.right - win_w).max(work.left);
+        let max_y = (work.bottom - win_h).max(work.top);
+        return (raw_x.clamp(work.left, max_x), raw_y.clamp(work.top, max_y));
+    }
+
+    (CW_USEDEFAULT, CW_USEDEFAULT)
+}
+
 pub(crate) fn get_window_dpi(hwnd: HWND) -> u32 {
     if hwnd != 0 {
         let dpi = unsafe { GetDpiForWindow(hwnd) };
@@ -118,6 +154,25 @@ pub(crate) fn scale_dpi(px_at_96: i32, dpi: u32) -> i32 {
     let safe_dpi = if dpi == 0 { 96 } else { dpi } as i64;
     let round = if px_at_96 >= 0 { 48 } else { -48 };
     ((px_at_96 as i64 * safe_dpi + round) / 96) as i32
+}
+
+pub(crate) fn move_focus_next_tab_item(
+    hwnd_dialog: HWND,
+    hwnd_current: HWND,
+    previous: bool,
+) -> bool {
+    if hwnd_dialog == 0 || hwnd_current == 0 {
+        return false;
+    }
+    let next = unsafe { GetNextDlgTabItem(hwnd_dialog, hwnd_current, i32::from(previous)) };
+    if next != 0 && next != hwnd_current {
+        unsafe {
+            SetFocus(next);
+        }
+        true
+    } else {
+        false
+    }
 }
 
 struct ClipboardGuard;
@@ -215,6 +270,14 @@ pub(crate) fn pick_folder_dialog(
     hwnd_owner: HWND,
     initial_dir: Option<&str>,
 ) -> Result<Option<String>, String> {
+    pick_folder_dialog_with_title(hwnd_owner, "ワークスペースのフォルダを選択", initial_dir)
+}
+
+pub(crate) fn pick_folder_dialog_with_title(
+    hwnd_owner: HWND,
+    dialog_title: &str,
+    initial_dir: Option<&str>,
+) -> Result<Option<String>, String> {
     let hr_init = unsafe { CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED) };
     let need_uninit = if hr_init >= 0 {
         true
@@ -266,7 +329,7 @@ pub(crate) fn pick_folder_dialog(
                 let _ = ((*(*dialog.0).lpVtbl).SetFolder)(dialog.0.cast(), folder_item.0);
             }
         }
-        let title = to_wide("ワークスペースのフォルダを選択");
+        let title = to_wide(dialog_title);
         ((*(*dialog.0).lpVtbl).SetTitle)(dialog.0.cast(), title.as_ptr());
 
         let hr_show = ((*(*dialog.0).lpVtbl).Show)(dialog.0.cast(), hwnd_owner);

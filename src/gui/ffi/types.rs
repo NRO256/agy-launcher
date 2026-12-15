@@ -157,6 +157,117 @@ pub(crate) struct NMHDR {
 }
 
 #[repr(C)]
+pub(crate) struct TCITEMW {
+    pub mask: UINT,
+    pub dwState: DWORD,
+    pub dwStateMask: DWORD,
+    pub pszText: *mut u16,
+    pub cchTextMax: i32,
+    pub iImage: i32,
+    pub lParam: LPARAM,
+}
+
+impl Default for TCITEMW {
+    fn default() -> Self {
+        Self {
+            mask: 0,
+            dwState: 0,
+            dwStateMask: 0,
+            pszText: null_mut(),
+            cchTextMax: 0,
+            iImage: 0,
+            lParam: 0,
+        }
+    }
+}
+
+#[repr(C)]
+pub(crate) struct LVCOLUMNW {
+    pub mask: UINT,
+    pub fmt: i32,
+    pub cx: i32,
+    pub pszText: *mut u16,
+    pub cchTextMax: i32,
+    pub iSubItem: i32,
+    pub iImage: i32,
+    pub iOrder: i32,
+    pub cxMin: i32,
+    pub cxDefault: i32,
+    pub cxIdeal: i32,
+}
+
+impl Default for LVCOLUMNW {
+    fn default() -> Self {
+        Self {
+            mask: 0,
+            fmt: 0,
+            cx: 0,
+            pszText: null_mut(),
+            cchTextMax: 0,
+            iSubItem: 0,
+            iImage: 0,
+            iOrder: 0,
+            cxMin: 0,
+            cxDefault: 0,
+            cxIdeal: 0,
+        }
+    }
+}
+
+#[repr(C)]
+pub(crate) struct LVITEMW {
+    pub mask: UINT,
+    pub iItem: i32,
+    pub iSubItem: i32,
+    pub state: UINT,
+    pub stateMask: UINT,
+    pub pszText: *mut u16,
+    pub cchTextMax: i32,
+    pub iImage: i32,
+    pub lParam: LPARAM,
+    pub iIndent: i32,
+    pub iGroupId: i32,
+    pub cColumns: UINT,
+    pub puColumns: *mut UINT,
+    pub piColFmt: *mut i32,
+    pub iGroup: i32,
+}
+
+impl Default for LVITEMW {
+    fn default() -> Self {
+        Self {
+            mask: 0,
+            iItem: 0,
+            iSubItem: 0,
+            state: 0,
+            stateMask: 0,
+            pszText: null_mut(),
+            cchTextMax: 0,
+            iImage: 0,
+            lParam: 0,
+            iIndent: 0,
+            iGroupId: 0,
+            cColumns: 0,
+            puColumns: null_mut(),
+            piColFmt: null_mut(),
+            iGroup: 0,
+        }
+    }
+}
+
+#[repr(C)]
+pub(crate) struct NMLISTVIEW {
+    pub hdr: NMHDR,
+    pub iItem: i32,
+    pub iSubItem: i32,
+    pub uNewState: UINT,
+    pub uOldState: UINT,
+    pub uChanged: UINT,
+    pub ptAction: POINT,
+    pub lParam: LPARAM,
+}
+
+#[repr(C)]
 pub(crate) struct COMBOBOXINFO {
     pub cbSize: DWORD,
     pub rcItem: RECT,

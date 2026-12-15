@@ -2,16 +2,19 @@ use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
 
-use crate::app::{AppState, QuotaState};
-use crate::process::{WM_APP_CATALOG_UPDATED, WM_APP_QUOTA_UPDATED, current_unix_secs};
+use crate::app::{ActiveTab, AppState, QuotaState};
+use crate::process::{
+    WM_APP_CATALOG_UPDATED, WM_APP_PLUGIN_LIST_UPDATED, WM_APP_PLUGIN_OP_DONE,
+    WM_APP_QUOTA_UPDATED, current_unix_secs,
+};
 
 use super::actions::{
     on_catalog_updated, on_command, on_copy_data, on_drop_files, on_quota_updated,
     save_current_config, start_background_refresh, start_quota_fetch, sync_all_controls_from_state,
 };
 use super::controls::{
-    ControlHandles, IDC_OPEN_BTN, MIN_CLIENT_H, MIN_CLIENT_W, apply_fonts, create_controls,
-    layout_controls,
+    ControlHandles, IDC_MAIN_TAB, IDC_OPEN_BTN, IDC_PLUGIN_LISTVIEW, MIN_CLIENT_H, MIN_CLIENT_W,
+    apply_fonts, create_controls, layout_controls,
 };
 use super::ffi::*;
 use super::helpers::{get_window_dpi, scale_dpi};
@@ -107,7 +110,13 @@ fn handle_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LR
             on_create(hwnd);
             0
         }
-        DM_GETDEFID => (DC_HASDEFID << 16) | (IDC_OPEN_BTN as LRESULT),
+        DM_GETDEFID => {
+            if with_state(|s| s.active_tab) == Some(ActiveTab::Plugins) {
+                0
+            } else {
+                (DC_HASDEFID << 16) | (IDC_OPEN_BTN as LRESULT)
+            }
+        }
         WM_GETMINMAXINFO => {
             on_get_minmax_info(hwnd, l_param);
             0
@@ -118,6 +127,17 @@ fn handle_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LR
         }
         WM_COPYDATA => on_copy_data(hwnd, l_param),
         WM_CTLCOLORSTATIC => on_ctl_color_static(hwnd, w_param, l_param),
+        WM_NOTIFY => {
+            if l_param != 0 {
+                let nmhdr = unsafe { &*(l_param as *const NMHDR) };
+                if nmhdr.idFrom == IDC_MAIN_TAB && nmhdr.code == TCN_SELCHANGE {
+                    super::plugin_actions::on_main_tab_selchange(hwnd);
+                } else if nmhdr.idFrom == IDC_PLUGIN_LISTVIEW && nmhdr.code == LVN_ITEMCHANGED {
+                    super::plugin_actions::on_plugin_list_notify(hwnd, l_param);
+                }
+            }
+            0
+        }
         WM_COMMAND => {
             on_command(hwnd, w_param);
             0
@@ -128,6 +148,14 @@ fn handle_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LR
         }
         WM_APP_QUOTA_UPDATED => {
             on_quota_updated();
+            0
+        }
+        WM_APP_PLUGIN_LIST_UPDATED => {
+            super::plugin_actions::on_plugin_list_updated(hwnd);
+            0
+        }
+        WM_APP_PLUGIN_OP_DONE => {
+            super::plugin_actions::on_plugin_op_done(hwnd);
             0
         }
         WM_DPICHANGED => {
@@ -146,7 +174,7 @@ fn handle_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LR
             0
         }
         WM_DROPFILES => {
-            on_drop_files(w_param);
+            on_drop_files(hwnd, w_param);
             0
         }
         WM_CLOSE => {
@@ -187,12 +215,18 @@ fn on_create(hwnd: HWND) {
     });
 
     let mut rc = RECT::default();
-    let client_w = if unsafe { GetClientRect(hwnd, &raw mut rc) } != 0 && rc.right > rc.left {
-        rc.right - rc.left
+    let (client_w, client_h) = if unsafe { GetClientRect(hwnd, &raw mut rc) } != 0
+        && rc.right > rc.left
+        && rc.bottom > rc.top
+    {
+        (rc.right - rc.left, rc.bottom - rc.top)
     } else {
-        scale_dpi(super::controls::DEFAULT_CLIENT_W, dpi)
+        (
+            scale_dpi(super::controls::DEFAULT_CLIENT_W, dpi),
+            scale_dpi(super::controls::DEFAULT_CLIENT_H, dpi),
+        )
     };
-    layout_controls(&handles, client_w, dpi);
+    layout_controls(&handles, client_w, client_h, dpi);
 
     let need_refresh = with_state_mut(|s| {
         s.hwnd_main = hwnd;
@@ -233,10 +267,12 @@ fn on_size(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) {
         return;
     }
     let client_w = (l_param & 0xFFFF) as i16 as i32;
+    let client_h = ((l_param >> 16) & 0xFFFF) as i16 as i32;
     if client_w > 0
+        && client_h > 0
         && let Some(handles) = get_handles_snapshot()
     {
-        layout_controls(&handles, client_w, get_window_dpi(hwnd));
+        layout_controls(&handles, client_w, client_h, get_window_dpi(hwnd));
     }
 }
 
@@ -333,12 +369,19 @@ fn on_dpi_changed(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) {
     }
 
     let mut client_rect = RECT::default();
-    let client_w = if unsafe { GetClientRect(hwnd, &raw mut client_rect) } != 0
+    let (client_w, client_h) = if unsafe { GetClientRect(hwnd, &raw mut client_rect) } != 0
         && client_rect.right > client_rect.left
+        && client_rect.bottom > client_rect.top
     {
-        client_rect.right - client_rect.left
+        (
+            client_rect.right - client_rect.left,
+            client_rect.bottom - client_rect.top,
+        )
     } else {
-        scale_dpi(super::controls::DEFAULT_CLIENT_W, new_dpi)
+        (
+            scale_dpi(super::controls::DEFAULT_CLIENT_W, new_dpi),
+            scale_dpi(super::controls::DEFAULT_CLIENT_H, new_dpi),
+        )
     };
 
     let new_ui_font = create_ui_font(new_dpi);
@@ -369,7 +412,7 @@ fn on_dpi_changed(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) {
 
     if let Some(handles) = get_handles_snapshot() {
         apply_fonts(&handles, active_ui_font, active_mono_font);
-        layout_controls(&handles, client_w, new_dpi);
+        layout_controls(&handles, client_w, client_h, new_dpi);
     }
 }
 

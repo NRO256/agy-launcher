@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::ptr::null_mut;
 
-use crate::app::{AppState, QuotaState};
+use crate::app::{ActiveTab, AppState, QuotaState};
 use crate::catalog::{load_catalog_from_cache, load_catalog_from_cache_as_live};
 use crate::command::resolve_workspace_path_input;
 use crate::process::{
@@ -12,7 +12,9 @@ use crate::process::{
 use super::COPYDATA_SET_WORKSPACE;
 use super::controls::{
     ControlHandles, IDC_CLOSE_BTN, IDC_CONTINUE_CHK, IDC_COPY_BTN, IDC_EFFORT_COMBO,
-    IDC_MODE_COMBO, IDC_MODEL_COMBO, IDC_MODEL_REFRESH, IDC_OPEN_BTN, IDC_SANDBOX_CHK,
+    IDC_MODE_COMBO, IDC_MODEL_COMBO, IDC_MODEL_REFRESH, IDC_OPEN_BTN, IDC_PLUGIN_DISABLE,
+    IDC_PLUGIN_ENABLE, IDC_PLUGIN_IMPORT, IDC_PLUGIN_INSTALL, IDC_PLUGIN_OPEN_DIR,
+    IDC_PLUGIN_REFRESH, IDC_PLUGIN_UNINSTALL, IDC_PLUGIN_VALIDATE, IDC_SANDBOX_CHK,
     IDC_SKIP_PERM_CHK, IDC_WS_BROWSE, IDC_WS_COMBO, get_combo_sel, is_any_catalog_combo_dropped,
     is_checkbox_checked, set_checkbox, set_combo_items, set_quota_text, set_status_text,
 };
@@ -430,6 +432,13 @@ pub(super) fn on_command(hwnd: HWND, w_param: WPARAM) {
                 DestroyWindow(hwnd);
             }
         }
+        (
+            IDC_PLUGIN_REFRESH | IDC_PLUGIN_ENABLE | IDC_PLUGIN_DISABLE | IDC_PLUGIN_VALIDATE
+            | IDC_PLUGIN_OPEN_DIR | IDC_PLUGIN_UNINSTALL | IDC_PLUGIN_INSTALL | IDC_PLUGIN_IMPORT,
+            BN_CLICKED,
+        ) => {
+            super::plugin_actions::on_plugin_command(hwnd, ctrl_id);
+        }
         (IDM_HELP_ABOUT, 0) => {
             super::about::show_about_dialog(hwnd);
         }
@@ -550,7 +559,7 @@ pub(super) fn save_current_config() {
     }
 }
 
-pub(super) fn on_drop_files(h_drop: WPARAM) {
+pub(super) fn on_drop_files(hwnd: HWND, h_drop: WPARAM) {
     let len = unsafe { DragQueryFileW(h_drop, 0, null_mut(), 0) };
     let dropped = if len > 0 {
         let mut buf = vec![0u16; (len as usize) + 1];
@@ -571,6 +580,10 @@ pub(super) fn on_drop_files(h_drop: WPARAM) {
     let Some(raw_path) = dropped else {
         return;
     };
+    if with_state(|s| s.active_tab) == Some(ActiveTab::Plugins) {
+        super::plugin_actions::on_drop_files_plugin_tab(hwnd, &raw_path);
+        return;
+    }
     let Some(resolved_dir) = resolve_workspace_path_input(&raw_path) else {
         if let Some(handles) = get_handles_snapshot()
             && let Some((hwnd_main, status)) = with_state_mut(|s| {

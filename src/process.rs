@@ -23,17 +23,35 @@ use crate::gui::ffi::{
     WaitForSingleObject,
 };
 use crate::gui::helpers::{HandleGuard, to_wide};
+use crate::plugin::json::{parse_plugin_list_json, parse_plugin_validate_json};
+use crate::plugin::validate::build_plugin_cli_args;
+use crate::plugin::{PluginInfo, PluginOpKind, PluginOpResult};
 use crate::quota::{QuotaReport, parse_usage_json};
 
 pub const REFRESH_TIMEOUT_MS: u64 = 45_000;
 pub const QUOTA_TIMEOUT_MS: u64 = 20_000;
+pub const PLUGIN_LIST_TIMEOUT_MS: u64 = 15_000;
 const PIPE_READ_CAP_BYTES: usize = 256 * 1024;
 pub const WM_APP_CATALOG_UPDATED: u32 = crate::gui::ffi::WM_APP + 1;
 pub const WM_APP_QUOTA_UPDATED: u32 = crate::gui::ffi::WM_APP + 2;
+pub const WM_APP_PLUGIN_LIST_UPDATED: u32 = crate::gui::ffi::WM_APP + 3;
+pub const WM_APP_PLUGIN_OP_DONE: u32 = crate::gui::ffi::WM_APP + 4;
 
 static QUOTA_FETCHING: AtomicBool = AtomicBool::new(false);
 static LATEST_QUOTA_RESULT: Mutex<Option<Result<QuotaReport, String>>> = Mutex::new(None);
 static LATEST_REFRESH_ERROR: Mutex<Option<String>> = Mutex::new(None);
+static PLUGIN_LIST_FETCHING: AtomicBool = AtomicBool::new(false);
+static LATEST_PLUGIN_LIST_RESULT: Mutex<Option<Result<Vec<PluginInfo>, String>>> = Mutex::new(None);
+static PLUGIN_OP_RUNNING: AtomicBool = AtomicBool::new(false);
+static LATEST_PLUGIN_OP_RESULT: Mutex<Option<PluginOpResult>> = Mutex::new(None);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    pub exit_code: Option<i32>,
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
 
 pub fn truncate_first_line(raw: &str, max_chars: usize) -> String {
     let first = raw
@@ -205,11 +223,11 @@ pub fn decode_console_bytes(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-pub fn run_command_with_timeout(
+pub fn run_command_capture_exit(
     exe: &Path,
     args: &[&str],
     timeout_ms: u64,
-) -> Result<String, String> {
+) -> Result<CommandOutput, String> {
     let mut child = Command::new(exe)
         .args(args)
         .stdin(Stdio::null())
@@ -287,27 +305,44 @@ pub fn run_command_with_timeout(
 
     let stdout_bytes = out_handle.join().unwrap_or_default();
     let stderr_bytes = err_handle.join().unwrap_or_default();
-    let stdout_str = decode_console_bytes(&stdout_bytes);
-    let stderr_str = decode_console_bytes(&stderr_bytes);
+    let stdout = decode_console_bytes(&stdout_bytes);
+    let stderr = decode_console_bytes(&stderr_bytes);
 
-    if !status.success() {
-        let detail = if !stderr_str.trim().is_empty() {
-            stderr_str.trim().to_string()
+    Ok(CommandOutput {
+        exit_code: status.code(),
+        success: status.success(),
+        stdout,
+        stderr,
+    })
+}
+
+pub fn run_command_with_timeout(
+    exe: &Path,
+    args: &[&str],
+    timeout_ms: u64,
+) -> Result<String, String> {
+    let out = run_command_capture_exit(exe, args, timeout_ms)?;
+
+    if !out.success {
+        let detail = if !out.stderr.trim().is_empty() {
+            out.stderr.trim().to_string()
         } else {
-            stdout_str.trim().to_string()
+            out.stdout.trim().to_string()
         };
+        let code_text = out
+            .exit_code
+            .map(|c| format!("exit code: {c}"))
+            .unwrap_or_else(|| "unknown exit code".to_string());
         return Err(format!(
-            "{} がエラー終了しました ({}): {}",
-            exe.display(),
-            status,
-            detail
+            "{} がエラー終了しました ({code_text}): {detail}",
+            exe.display()
         ));
     }
 
-    if stdout_str.trim().is_empty() && !stderr_str.trim().is_empty() {
-        Ok(stderr_str)
+    if out.stdout.trim().is_empty() && !out.stderr.trim().is_empty() {
+        Ok(out.stderr)
     } else {
-        Ok(stdout_str)
+        Ok(out.stdout)
     }
 }
 
@@ -549,6 +584,205 @@ fn fetch_quota_sync() -> Result<QuotaReport, String> {
     }
 }
 
+fn fetch_plugin_list_sync() -> Result<Vec<PluginInfo>, String> {
+    let agy_exe = find_executable("agy.exe")
+        .ok_or_else(|| "agy.exe が PATH 上に見つかりません。".to_string())?;
+    let out = run_command_with_timeout(
+        &agy_exe,
+        &["plugin", "list", "--json"],
+        PLUGIN_LIST_TIMEOUT_MS,
+    )?;
+    parse_plugin_list_json(&out)
+}
+
+pub fn take_latest_plugin_list_result() -> Option<Result<Vec<PluginInfo>, String>> {
+    LATEST_PLUGIN_LIST_RESULT
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+}
+
+pub fn spawn_plugin_list_fetch(hwnd: HWND) -> bool {
+    if PLUGIN_LIST_FETCHING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+
+    std::thread::spawn(move || {
+        let res = fetch_plugin_list_sync();
+        if let Ok(mut guard) = LATEST_PLUGIN_LIST_RESULT.lock() {
+            *guard = Some(res);
+        }
+        PLUGIN_LIST_FETCHING.store(false, Ordering::Release);
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                PostMessageW(hwnd, WM_APP_PLUGIN_LIST_UPDATED, 0, 0);
+            }
+        }
+    });
+    true
+}
+
+fn combine_raw_output(out: &CommandOutput) -> String {
+    let mut parts = Vec::new();
+    if !out.stdout.trim().is_empty() {
+        parts.push(out.stdout.trim().to_string());
+    }
+    if !out.stderr.trim().is_empty() {
+        parts.push(out.stderr.trim().to_string());
+    }
+    parts.join("\r\n")
+}
+
+fn execute_plugin_op_sync(op: PluginOpKind, target: &str) -> PluginOpResult {
+    let args = match build_plugin_cli_args(op, target) {
+        Ok(a) => a,
+        Err(err) => {
+            return PluginOpResult {
+                op,
+                target: target.to_string(),
+                success: false,
+                summary: err.clone(),
+                validate_report: None,
+                raw_output: err,
+            };
+        }
+    };
+
+    let Some(agy_exe) = find_executable("agy.exe") else {
+        let msg = "agy.exe が PATH 上に見つかりません。".to_string();
+        return PluginOpResult {
+            op,
+            target: target.to_string(),
+            success: false,
+            summary: msg.clone(),
+            validate_report: None,
+            raw_output: msg,
+        };
+    };
+
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = match run_command_capture_exit(&agy_exe, &arg_refs, op.timeout_ms()) {
+        Ok(o) => o,
+        Err(err) => {
+            return PluginOpResult {
+                op,
+                target: target.to_string(),
+                success: false,
+                summary: err.clone(),
+                validate_report: None,
+                raw_output: err,
+            };
+        }
+    };
+
+    let raw_output = combine_raw_output(&out);
+    if op == PluginOpKind::Validate {
+        match parse_plugin_validate_json(&out.stdout) {
+            Ok(report) => {
+                let success = out.success && report.error_count() == 0;
+                let summary = report.format_summary_line();
+                return PluginOpResult {
+                    op,
+                    target: target.to_string(),
+                    success,
+                    summary,
+                    validate_report: Some(report),
+                    raw_output,
+                };
+            }
+            Err(parse_err) => {
+                let fallback = truncate_first_line(&raw_output, 120);
+                let summary = if fallback.is_empty() {
+                    parse_err
+                } else {
+                    format!("{parse_err} ({fallback})")
+                };
+                return PluginOpResult {
+                    op,
+                    target: target.to_string(),
+                    success: false,
+                    summary,
+                    validate_report: None,
+                    raw_output,
+                };
+            }
+        }
+    }
+
+    if out.success {
+        let detail = truncate_first_line(&raw_output, 120);
+        let summary = if detail.is_empty() {
+            format!("「{target}」の{}が完了しました。", op.label_ja())
+        } else {
+            format!("「{target}」の{}が完了しました: {detail}", op.label_ja())
+        };
+        PluginOpResult {
+            op,
+            target: target.to_string(),
+            success: true,
+            summary,
+            validate_report: None,
+            raw_output,
+        }
+    } else {
+        let detail = if !out.stderr.trim().is_empty() {
+            truncate_first_line(&out.stderr, 140)
+        } else {
+            truncate_first_line(&out.stdout, 140)
+        };
+        let code_info = out
+            .exit_code
+            .map(|c| format!("終了コード {c}"))
+            .unwrap_or_else(|| "異常終了".to_string());
+        let summary = if detail.is_empty() {
+            format!("{}に失敗しました ({code_info})。", op.label_ja())
+        } else {
+            format!("{}に失敗しました ({code_info}): {detail}", op.label_ja())
+        };
+        PluginOpResult {
+            op,
+            target: target.to_string(),
+            success: false,
+            summary,
+            validate_report: None,
+            raw_output,
+        }
+    }
+}
+
+pub fn take_latest_plugin_op_result() -> Option<PluginOpResult> {
+    LATEST_PLUGIN_OP_RESULT
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+}
+
+pub fn spawn_plugin_operation(hwnd: HWND, op: PluginOpKind, target: String) -> bool {
+    if PLUGIN_OP_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+
+    std::thread::spawn(move || {
+        let result = execute_plugin_op_sync(op, &target);
+        if let Ok(mut guard) = LATEST_PLUGIN_OP_RESULT.lock() {
+            *guard = Some(result);
+        }
+        PLUGIN_OP_RUNNING.store(false, Ordering::Release);
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                PostMessageW(hwnd, WM_APP_PLUGIN_OP_DONE, 0, 0);
+            }
+        }
+    });
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,5 +825,20 @@ mod tests {
         let cp932 = [0x83u8, 0x47, 0x83, 0x89, 0x81, 0x5B];
         let decoded = decode_console_bytes(&cp932);
         assert!(decoded == "エラー" || !decoded.is_empty());
+    }
+
+    #[test]
+    fn test_run_command_capture_exit_preserves_nonzero_stdout_and_stderr() {
+        let cmd = find_executable("cmd.exe").expect("cmd.exe should exist");
+        let out = run_command_capture_exit(
+            &cmd,
+            &["/C", "echo ok_out & echo err_out 1>&2 & exit /B 3"],
+            5_000,
+        )
+        .expect("capture exit should return Ok even on exit code 3");
+        assert_eq!(out.exit_code, Some(3));
+        assert!(!out.success);
+        assert!(out.stdout.contains("ok_out"), "stdout: {}", out.stdout);
+        assert!(out.stderr.contains("err_out"), "stderr: {}", out.stderr);
     }
 }

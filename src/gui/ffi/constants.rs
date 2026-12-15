@@ -40,19 +40,26 @@ pub(crate) const WS_THICKFRAME: DWORD = 0x0004_0000;
 pub(crate) const WS_MINIMIZEBOX: DWORD = 0x0002_0000;
 pub(crate) const WS_MAXIMIZEBOX: DWORD = 0x0001_0000;
 pub(crate) const WS_CLIPCHILDREN: DWORD = 0x0200_0000;
+pub(crate) const WS_CLIPSIBLINGS: DWORD = 0x0400_0000;
 pub(crate) const WS_CHILD: DWORD = 0x4000_0000;
 pub(crate) const WS_VISIBLE: DWORD = 0x1000_0000;
 pub(crate) const WS_TABSTOP: DWORD = 0x0001_0000;
 pub(crate) const WS_GROUP: DWORD = 0x0002_0000;
 pub(crate) const WS_VSCROLL: DWORD = 0x0020_0000;
+pub(crate) const WS_HSCROLL: DWORD = 0x0010_0000;
 pub(crate) const WS_BORDER: DWORD = 0x0080_0000;
 pub(crate) const WS_EX_DLGMODALFRAME: DWORD = 0x0000_0001;
 pub(crate) const WS_EX_CLIENTEDGE: DWORD = 0x0000_0200;
 
 pub(crate) const CW_USEDEFAULT: i32 = 0x8000_0000_u32 as i32;
+pub(crate) const SW_HIDE: i32 = 0;
 pub(crate) const SW_SHOWNORMAL: i32 = 1;
 pub(crate) const SW_SHOW: i32 = 5;
 pub(crate) const SW_RESTORE: i32 = 9;
+pub(crate) const HWND_BOTTOM: isize = 1;
+pub(crate) const SWP_NOSIZE: UINT = 0x0001;
+pub(crate) const SWP_NOMOVE: UINT = 0x0002;
+pub(crate) const SWP_NOACTIVATE: UINT = 0x0010;
 
 // Menu
 pub(crate) const MF_STRING: UINT = 0x0000;
@@ -75,6 +82,7 @@ pub(crate) const BST_UNCHECKED: WPARAM = 0;
 pub(crate) const BST_CHECKED: WPARAM = 1;
 
 pub(crate) const ES_MULTILINE: DWORD = 0x0004;
+pub(crate) const ES_AUTOVSCROLL: DWORD = 0x0040;
 pub(crate) const ES_AUTOHSCROLL: DWORD = 0x0080;
 pub(crate) const ES_READONLY: DWORD = 0x0800;
 pub(crate) const EM_SETSEL: UINT = 0x00B1;
@@ -105,6 +113,7 @@ pub(crate) const BN_CLICKED: u16 = 0;
 pub(crate) const WM_CREATE: UINT = 0x0001;
 pub(crate) const WM_DESTROY: UINT = 0x0002;
 pub(crate) const WM_SIZE: UINT = 0x0005;
+pub(crate) const WM_SETREDRAW: UINT = 0x000B;
 pub(crate) const WM_SETTEXT: UINT = 0x000C;
 pub(crate) const WM_GETTEXT: UINT = 0x000D;
 pub(crate) const WM_GETTEXTLENGTH: UINT = 0x000E;
@@ -133,6 +142,7 @@ pub(crate) const SMTO_ABORTIFHUNG: UINT = 0x0002;
 
 pub(crate) const SIZE_MINIMIZED: WPARAM = 1;
 
+pub(crate) const VK_TAB: usize = 0x09;
 pub(crate) const VK_RETURN: usize = 0x0D;
 pub(crate) const VK_SHIFT: i32 = 0x10;
 pub(crate) const VK_CONTROL: i32 = 0x11;
@@ -176,8 +186,46 @@ pub(crate) const CF_UNICODETEXT: UINT = 13;
 pub(crate) const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 
 // Common Controls
+pub(crate) const ICC_LISTVIEW_CLASSES: DWORD = 0x0000_0001;
+pub(crate) const ICC_TAB_CLASSES: DWORD = 0x0000_0008;
 pub(crate) const ICC_STANDARD_CLASSES: DWORD = 0x0000_4000;
 pub(crate) const ICC_LINK_CLASS: DWORD = 0x0000_8000;
+
+// Tab Control
+pub(crate) const TCS_TABS: DWORD = 0x0000;
+pub(crate) const TCIF_TEXT: UINT = 0x0001;
+pub(crate) const TCM_GETCURSEL: UINT = 0x130B;
+pub(crate) const TCM_SETCURSEL: UINT = 0x130C;
+pub(crate) const TCM_ADJUSTRECT: UINT = 0x1328;
+pub(crate) const TCM_INSERTITEMW: UINT = 0x133E;
+pub(crate) const TCN_SELCHANGE: UINT = (-551i32) as UINT;
+
+// ListView
+pub(crate) const LVS_REPORT: DWORD = 0x0001;
+pub(crate) const LVS_SINGLESEL: DWORD = 0x0004;
+pub(crate) const LVS_SHOWSELALWAYS: DWORD = 0x0008;
+pub(crate) const LVS_EX_GRIDLINES: DWORD = 0x0000_0001;
+pub(crate) const LVS_EX_FULLROWSELECT: DWORD = 0x0000_0020;
+pub(crate) const LVCF_FMT: UINT = 0x0001;
+pub(crate) const LVCF_WIDTH: UINT = 0x0002;
+pub(crate) const LVCF_TEXT: UINT = 0x0004;
+pub(crate) const LVCF_SUBITEM: UINT = 0x0008;
+pub(crate) const LVCFMT_LEFT: i32 = 0x0000;
+pub(crate) const LVIF_TEXT: UINT = 0x0001;
+pub(crate) const LVIF_STATE: UINT = 0x0008;
+pub(crate) const LVIS_FOCUSED: UINT = 0x0001;
+pub(crate) const LVIS_SELECTED: UINT = 0x0002;
+pub(crate) const LVNI_SELECTED: WPARAM = 0x0002;
+pub(crate) const LVM_DELETEALLITEMS: UINT = 0x1009;
+pub(crate) const LVM_GETNEXTITEM: UINT = 0x100C;
+pub(crate) const LVM_ENSUREVISIBLE: UINT = 0x1013;
+pub(crate) const LVM_SETCOLUMNWIDTH: UINT = 0x101E;
+pub(crate) const LVM_SETITEMSTATE: UINT = 0x102B;
+pub(crate) const LVM_SETEXTENDEDLISTVIEWSTYLE: UINT = 0x1036;
+pub(crate) const LVM_INSERTITEMW: UINT = 0x104D;
+pub(crate) const LVM_INSERTCOLUMNW: UINT = 0x1061;
+pub(crate) const LVM_SETITEMTEXTW: UINT = 0x1074;
+pub(crate) const LVN_ITEMCHANGED: UINT = (-101i32) as UINT;
 
 // Font
 pub(crate) const FW_NORMAL: i32 = 400;

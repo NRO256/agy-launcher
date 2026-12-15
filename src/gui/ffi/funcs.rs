@@ -46,6 +46,7 @@ unsafe extern "system" {
         wMsgFilterMax: UINT,
     ) -> BOOL;
     pub(crate) fn IsDialogMessageW(hDlg: HWND, lpMsg: *mut MSG) -> BOOL;
+    pub(crate) fn GetNextDlgTabItem(hDlg: HWND, hCtl: HWND, bPrevious: BOOL) -> HWND;
     pub(crate) fn TranslateMessage(lpMsg: *const MSG) -> BOOL;
     pub(crate) fn DispatchMessageW(lpMsg: *const MSG) -> LRESULT;
     pub(crate) fn PostQuitMessage(nExitCode: i32);
@@ -67,6 +68,15 @@ unsafe extern "system" {
         nWidth: i32,
         nHeight: i32,
         bRepaint: BOOL,
+    ) -> BOOL;
+    pub(crate) fn SetWindowPos(
+        hWnd: HWND,
+        hWndInsertAfter: HWND,
+        X: i32,
+        Y: i32,
+        cx: i32,
+        cy: i32,
+        uFlags: UINT,
     ) -> BOOL;
     pub(crate) fn GetClientRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
     pub(crate) fn GetWindowRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
