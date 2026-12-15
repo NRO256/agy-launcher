@@ -168,6 +168,8 @@ pub(crate) fn decode_json_string_with_len(input: &str) -> Option<(String, usize)
                                     }
                                 }
                                 out.push('\u{FFFD}');
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                out.push('\u{FFFD}');
                             } else if let Some(ch) = char::from_u32(code) {
                                 out.push(ch);
                             }

@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::ptr::{copy_nonoverlapping, null_mut};
+use std::ptr::{copy_nonoverlapping, null, null_mut};
+use std::time::Duration;
 
 use crate::command::resolve_workspace_path_input;
 
@@ -87,6 +88,28 @@ pub(crate) fn show_error_dialog(hwnd: HWND, title: &str, msg: &str) {
     let m = to_wide(msg);
     unsafe {
         MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+pub(crate) fn open_external_url(hwnd: HWND, title: &str, url: &str) {
+    let verb = to_wide("open");
+    let target = to_wide(url);
+    let res = unsafe {
+        ShellExecuteW(
+            hwnd,
+            verb.as_ptr(),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if res <= 32 {
+        show_error_dialog(
+            hwnd,
+            title,
+            &format!("URL をブラウザで開けませんでした:\n{url}"),
+        );
     }
 }
 
@@ -202,7 +225,17 @@ pub(crate) fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> Result<(), Strin
     let bytes_len = wide.len() * std::mem::size_of::<u16>();
 
     unsafe {
-        if OpenClipboard(hwnd) == 0 {
+        let mut opened = false;
+        for attempt in 0..3 {
+            if OpenClipboard(hwnd) != 0 {
+                opened = true;
+                break;
+            }
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+        if !opened {
             return Err("クリップボードを開けませんでした。".to_string());
         }
         let _clipboard_guard = ClipboardGuard;
@@ -311,7 +344,8 @@ pub(crate) fn pick_folder_dialog_with_title(
         let mut opts: DWORD = 0;
         let hr_get = ((*(*dialog.0).lpVtbl).GetOptions)(dialog.0.cast(), &raw mut opts);
         if hr_get >= 0 {
-            let new_opts = opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+            let new_opts =
+                opts | FOS_NOCHANGEDIR | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
             ((*(*dialog.0).lpVtbl).SetOptions)(dialog.0.cast(), new_opts);
         }
         if let Some(dir) = initial_dir.and_then(resolve_workspace_path_input) {

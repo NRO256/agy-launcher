@@ -5,16 +5,13 @@ use std::sync::Once;
 
 use crate::plugin::validate::{validate_import_source, validate_install_target};
 
-use super::controls::{get_combo_sel, is_combo_dropped, set_combo_items};
+use super::controls::{get_combo_sel, set_combo_items};
 use super::ffi::*;
 use super::helpers::{
-    calc_modal_pos, copy_text_to_clipboard, get_combo_item_text, get_window_dpi, get_window_text,
-    move_focus_next_tab_item, pick_folder_dialog_with_title, scale_dpi, set_window_text,
-    show_error_dialog, to_wide,
+    copy_text_to_clipboard, get_combo_item_text, get_window_text, pick_folder_dialog_with_title,
+    set_window_text, show_error_dialog, to_wide,
 };
-use super::is_key_down;
-use super::theme::create_ui_font;
-use super::wndproc::APP_STATE;
+use super::modal::{ModalCtx, ModalLoopOptions, run_modal_window};
 
 const PLUGIN_MODAL_CLASS: &str = "AgyLauncherPluginModalClass";
 static REGISTER_MODAL_CLASS: Once = Once::new();
@@ -22,42 +19,6 @@ static REGISTER_MODAL_CLASS: Once = Once::new();
 const IDC_MODAL_INPUT: usize = 4001;
 const IDC_MODAL_BROWSE: usize = 4002;
 const IDC_MODAL_COPY: usize = 4003;
-
-pub(crate) struct ModalOpenGuard;
-
-impl ModalOpenGuard {
-    pub fn acquire() -> Option<Self> {
-        let ok = APP_STATE.with(|cell| {
-            let Ok(mut guard) = cell.try_borrow_mut() else {
-                return false;
-            };
-            match guard.as_mut() {
-                Some(state) => {
-                    if state.modal_open {
-                        false
-                    } else {
-                        state.modal_open = true;
-                        true
-                    }
-                }
-                None => true,
-            }
-        });
-        ok.then_some(Self)
-    }
-}
-
-impl Drop for ModalOpenGuard {
-    fn drop(&mut self) {
-        APP_STATE.with(|cell| {
-            if let Ok(mut guard) = cell.try_borrow_mut()
-                && let Some(state) = guard.as_mut()
-            {
-                state.modal_open = false;
-            }
-        });
-    }
-}
 
 #[derive(Clone, Copy)]
 enum ModalKind {
@@ -89,7 +50,7 @@ unsafe extern "system" fn plugin_modal_wnd_proc(
     }
 }
 
-fn handle_modal_message(hwnd: HWND, msg: UINT, w_param: WPARAM, _l_param: LPARAM) -> LRESULT {
+fn handle_modal_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
     match msg {
         DM_GETDEFID => (DC_HASDEFID << 16) | (IDOK as LRESULT),
         WM_CLOSE => {
@@ -145,7 +106,7 @@ fn handle_modal_message(hwnd: HWND, msg: UINT, w_param: WPARAM, _l_param: LPARAM
                         Err(err) => show_error_dialog(hwnd, "コピーエラー", &err),
                     }
                 }
-                (IDOK, _) => match st.kind {
+                (IDOK, BN_CLICKED) => match st.kind {
                     ModalKind::ValidateResult => {
                         st.closed.set(true);
                     }
@@ -189,19 +150,20 @@ fn handle_modal_message(hwnd: HWND, msg: UINT, w_param: WPARAM, _l_param: LPARAM
                         }
                     }
                 },
-                (IDCANCEL, _) => {
+                (IDCANCEL, BN_CLICKED) => {
                     st.closed.set(true);
                 }
                 _ => {}
             }
             0
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, w_param, _l_param) },
+        _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
     }
 }
 
-fn ensure_modal_class(h_inst: HINSTANCE) -> Vec<u16> {
+fn ensure_modal_class() -> Vec<u16> {
     let class_w = to_wide(PLUGIN_MODAL_CLASS);
+    let h_inst = unsafe { GetModuleHandleW(null_mut()) };
     REGISTER_MODAL_CLASS.call_once(|| {
         let wc = WNDCLASSEXW {
             lpfnWndProc: Some(plugin_modal_wnd_proc),
@@ -218,63 +180,7 @@ fn ensure_modal_class(h_inst: HINSTANCE) -> Vec<u16> {
     class_w
 }
 
-struct ModalCtx {
-    parent: HWND,
-    h_inst: HINSTANCE,
-    font: HFONT,
-}
-
-impl ModalCtx {
-    fn create_child(
-        &self,
-        ex_style: DWORD,
-        class_name: &str,
-        text: &str,
-        style: DWORD,
-        rect: (i32, i32, i32, i32),
-        id: usize,
-    ) -> HWND {
-        let cls = to_wide(class_name);
-        let txt = to_wide(text);
-        let child = unsafe {
-            CreateWindowExW(
-                ex_style,
-                cls.as_ptr(),
-                txt.as_ptr(),
-                WS_CHILD | WS_VISIBLE | style,
-                rect.0,
-                rect.1,
-                rect.2,
-                rect.3,
-                self.parent,
-                id as HMENU,
-                self.h_inst,
-                null_mut(),
-            )
-        };
-        if child != 0 && self.font != 0 {
-            unsafe {
-                SendMessageW(child, WM_SETFONT, self.font as WPARAM, 1);
-            }
-        }
-        child
-    }
-}
-
-fn is_modal_ctrl_a_target(kind: ModalKind, input_hwnd: HWND, focus: HWND) -> bool {
-    if focus == 0 || input_hwnd == 0 {
-        return false;
-    }
-    match kind {
-        ModalKind::Install | ModalKind::ValidateResult => focus == input_hwnd,
-        ModalKind::Import => {
-            let mut info = COMBOBOXINFO::default();
-            unsafe { GetComboBoxInfo(input_hwnd, &raw mut info) != 0 && info.hwndItem == focus }
-        }
-    }
-}
-
-fn run_modal_dialog<F>(
+fn run_plugin_modal<F>(
     parent: HWND,
     kind: ModalKind,
     title: &str,
@@ -285,203 +191,74 @@ fn run_modal_dialog<F>(
 where
     F: FnOnce(&ModalCtx, i32, i32) -> (HWND, HWND),
 {
-    let _modal_guard = ModalOpenGuard::acquire()?;
-    let h_inst = unsafe { GetModuleHandleW(null_mut()) };
-    let class_w = ensure_modal_class(h_inst);
-    let prev_focus = unsafe { GetFocus() };
-    let dpi = get_window_dpi(parent);
-    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-    let ex_style = WS_EX_DLGMODALFRAME;
-
-    let client_w = scale_dpi(client_size_96.0, dpi);
-    let client_h = scale_dpi(client_size_96.1, dpi);
-    let mut win_rect = RECT {
-        left: 0,
-        top: 0,
-        right: client_w,
-        bottom: client_h,
-    };
-    unsafe {
-        AdjustWindowRectExForDpi(&raw mut win_rect, style, 0, ex_style, dpi);
-    }
-    let win_w = win_rect.right - win_rect.left;
-    let win_h = win_rect.bottom - win_rect.top;
-    let (win_x, win_y) = calc_modal_pos(parent, win_w, win_h);
-
-    let title_w = to_wide(title);
-    let dlg = unsafe {
-        CreateWindowExW(
-            ex_style,
-            class_w.as_ptr(),
-            title_w.as_ptr(),
-            style,
-            win_x,
-            win_y,
-            win_w,
-            win_h,
-            parent,
-            0,
-            h_inst,
-            null_mut(),
-        )
-    };
-    if dlg == 0 {
-        return None;
-    }
-
-    let h_font = create_ui_font(dpi);
-    let ctx = ModalCtx {
-        parent: dlg,
-        h_inst,
-        font: h_font,
-    };
-    let (input_hwnd, initial_focus) = build_controls(&ctx, client_w, client_h);
-
-    let state = ModalDialogState {
-        kind,
-        closed: Cell::new(false),
-        input_hwnd,
-        result_text: RefCell::new(None),
-        copy_source,
-    };
-
-    unsafe {
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&raw const state) as isize);
-        if parent != 0 {
-            EnableWindow(parent, 0);
-        }
-        ShowWindow(dlg, SW_SHOW);
-        UpdateWindow(dlg);
-        if initial_focus != 0 {
-            SetFocus(initial_focus);
-        }
-    }
-
-    let mut msg = MSG::default();
-    let mut quit_code: Option<i32> = None;
-    while !state.closed.get() {
-        let ret = unsafe { GetMessageW(&raw mut msg, 0, 0, 0) };
-        if ret == 0 {
-            quit_code = Some(msg.wParam as i32);
-            break;
-        }
-        if ret < 0 {
-            break;
-        }
-        if matches!(kind, ModalKind::Import)
-            && msg.message == WM_KEYDOWN
-            && matches!(msg.wParam, VK_RETURN | VK_ESCAPE)
-            && is_combo_dropped(input_hwnd)
-        {
-            unsafe {
-                TranslateMessage(&raw const msg);
-                DispatchMessageW(&raw const msg);
-                if is_combo_dropped(input_hwnd) {
-                    SendMessageW(input_hwnd, CB_SHOWDROPDOWN, 0, 0);
-                }
-            }
-            continue;
-        }
-        if msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE {
-            break;
-        }
-        if matches!(kind, ModalKind::ValidateResult)
-            && msg.message == WM_KEYDOWN
-            && msg.wParam == VK_TAB
-            && !is_key_down(VK_CONTROL)
-            && !is_key_down(VK_MENU)
-            && input_hwnd != 0
-            && unsafe { GetFocus() } == input_hwnd
-        {
-            move_focus_next_tab_item(dlg, input_hwnd, is_key_down(VK_SHIFT));
-            continue;
-        }
-        if matches!(kind, ModalKind::ValidateResult)
-            && msg.message == WM_CHAR
-            && msg.wParam == 0x09
-            && msg.hwnd == input_hwnd
-        {
-            continue;
-        }
-        if msg.message == WM_KEYDOWN
-            && msg.wParam == VK_A
-            && is_key_down(VK_CONTROL)
-            && !is_key_down(VK_MENU)
-            && !is_key_down(VK_SHIFT)
-        {
-            let focus = unsafe { GetFocus() };
-            if is_modal_ctrl_a_target(kind, input_hwnd, focus) {
-                unsafe {
-                    SendMessageW(focus, EM_SETSEL, 0, -1);
-                }
-                continue;
-            }
-        }
-        if msg.message == WM_CHAR
-            && msg.wParam == 0x01
-            && is_modal_ctrl_a_target(kind, input_hwnd, msg.hwnd)
-        {
-            continue;
-        }
-        if unsafe { IsDialogMessageW(dlg, &raw mut msg) } == 0 {
-            unsafe {
-                TranslateMessage(&raw const msg);
-                DispatchMessageW(&raw const msg);
-            }
-        }
-    }
-
-    let out = state.result_text.borrow_mut().take();
-
-    // モーダル終了順序: EnableWindow(parent, TRUE) -> GWLP_USERDATA=0 -> DestroyWindow -> SetForegroundWindow
-    unsafe {
-        if parent != 0 {
-            EnableWindow(parent, 1);
-        }
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
-        DestroyWindow(dlg);
-        if h_font != 0 {
-            DeleteObject(h_font);
-        }
-        if parent != 0 && IsWindow(parent) != 0 {
-            SetForegroundWindow(parent);
-        }
-        if prev_focus != 0 && IsWindow(prev_focus) != 0 {
-            SetFocus(prev_focus);
-        }
-        if let Some(code) = quit_code {
-            PostQuitMessage(code);
-        }
-    }
-
-    out
+    let class_w = ensure_modal_class();
+    run_modal_window(
+        parent,
+        &class_w,
+        title,
+        client_size_96,
+        |ctx, cw, ch| {
+            let (input_hwnd, initial_focus) = build_controls(ctx, cw, ch);
+            let opts = match kind {
+                ModalKind::Install => ModalLoopOptions {
+                    initial_focus,
+                    multiline_tab_escape_hwnd: 0,
+                    ctrl_a_edit_hwnd: input_hwnd,
+                    ctrl_a_combo_hwnd: 0,
+                },
+                ModalKind::Import => ModalLoopOptions {
+                    initial_focus,
+                    multiline_tab_escape_hwnd: 0,
+                    ctrl_a_edit_hwnd: 0,
+                    ctrl_a_combo_hwnd: input_hwnd,
+                },
+                ModalKind::ValidateResult => ModalLoopOptions {
+                    initial_focus,
+                    multiline_tab_escape_hwnd: input_hwnd,
+                    ctrl_a_edit_hwnd: input_hwnd,
+                    ctrl_a_combo_hwnd: 0,
+                },
+            };
+            (
+                ModalDialogState {
+                    kind,
+                    closed: Cell::new(false),
+                    input_hwnd,
+                    result_text: RefCell::new(None),
+                    copy_source,
+                },
+                opts,
+            )
+        },
+        |state| state.closed.get(),
+        |state| state.result_text.into_inner(),
+    )
+    .flatten()
 }
 
 pub(crate) fn show_install_plugin_dialog(
     parent: HWND,
     initial_target: Option<&str>,
 ) -> Option<String> {
-    let dpi = get_window_dpi(parent);
-    let s = |v: i32| scale_dpi(v, dpi);
     let init_val = initial_target.unwrap_or("").to_string();
 
-    run_modal_dialog(
+    run_plugin_modal(
         parent,
         ModalKind::Install,
         "プラグインのインストール",
         (560, 148),
         String::new(),
         |ctx, cw, _ch| {
-            let margin = s(14);
+            let margin = ctx.s(14);
             let content_w = cw - margin * 2;
-            let browse_w = s(124);
-            let gap = s(8);
+            let browse_w = ctx.s(124);
+            let gap = ctx.s(8);
             let edit_w = content_w - browse_w - gap;
-            let label_h = s(22);
-            let ctrl_h = s(28);
-            let btn_w = s(132);
-            let cancel_w = s(112);
-            let btn_h = s(32);
+            let label_h = ctx.s(22);
+            let ctrl_h = ctx.s(28);
+            let btn_w = ctx.s(132);
+            let cancel_w = ctx.s(112);
+            let btn_h = ctx.s(32);
 
             let _lbl = ctx.create_child(
                 0,
@@ -491,7 +268,7 @@ pub(crate) fn show_install_plugin_dialog(
                 (margin, margin, content_w, label_h),
                 0,
             );
-            let row_y = margin + label_h + s(4);
+            let row_y = margin + label_h + ctx.s(4);
             let input_edit = ctx.create_child(
                 WS_EX_CLIENTEDGE,
                 "EDIT",
@@ -509,7 +286,7 @@ pub(crate) fn show_install_plugin_dialog(
                 IDC_MODAL_BROWSE,
             );
 
-            let btn_y = row_y + ctrl_h + s(18);
+            let btn_y = row_y + ctrl_h + ctx.s(18);
             let _ok = ctx.create_child(
                 0,
                 "BUTTON",
@@ -535,26 +312,23 @@ pub(crate) fn show_install_plugin_dialog(
 }
 
 pub(crate) fn show_import_plugin_dialog(parent: HWND) -> Option<String> {
-    let dpi = get_window_dpi(parent);
-    let s = |v: i32| scale_dpi(v, dpi);
-
-    run_modal_dialog(
+    run_plugin_modal(
         parent,
         ModalKind::Import,
         "プラグインのインポート",
         (540, 148),
         String::new(),
         |ctx, cw, _ch| {
-            let margin = s(14);
+            let margin = ctx.s(14);
             let content_w = cw - margin * 2;
-            let browse_w = s(124);
-            let gap = s(8);
+            let browse_w = ctx.s(124);
+            let gap = ctx.s(8);
             let combo_w = content_w - browse_w - gap;
-            let label_h = s(22);
-            let ctrl_h = s(28);
-            let btn_w = s(132);
-            let cancel_w = s(112);
-            let btn_h = s(32);
+            let label_h = ctx.s(22);
+            let ctrl_h = ctx.s(28);
+            let btn_w = ctx.s(132);
+            let cancel_w = ctx.s(112);
+            let btn_h = ctx.s(32);
 
             let _lbl = ctx.create_child(
                 0,
@@ -564,13 +338,13 @@ pub(crate) fn show_import_plugin_dialog(parent: HWND) -> Option<String> {
                 (margin, margin, content_w, label_h),
                 0,
             );
-            let row_y = margin + label_h + s(4);
+            let row_y = margin + label_h + ctx.s(4);
             let combo = ctx.create_child(
                 0,
                 "COMBOBOX",
                 "",
                 WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWN | CBS_AUTOHSCROLL,
-                (margin, row_y, combo_w, s(180)),
+                (margin, row_y, combo_w, ctx.s(180)),
                 IDC_MODAL_INPUT,
             );
             set_combo_items(combo, &["gemini", "claude"], 0);
@@ -583,7 +357,7 @@ pub(crate) fn show_import_plugin_dialog(parent: HWND) -> Option<String> {
                 IDC_MODAL_BROWSE,
             );
 
-            let btn_y = row_y + ctrl_h + s(18);
+            let btn_y = row_y + ctrl_h + ctx.s(18);
             let _ok = ctx.create_child(
                 0,
                 "BUTTON",
@@ -606,26 +380,24 @@ pub(crate) fn show_import_plugin_dialog(parent: HWND) -> Option<String> {
 }
 
 pub(crate) fn show_validate_result_dialog(parent: HWND, plugin_label: &str, report_text: &str) {
-    let dpi = get_window_dpi(parent);
-    let s = |v: i32| scale_dpi(v, dpi);
     let title = format!("検証結果 - {plugin_label}");
     let body = report_text.to_string();
 
-    let _ = run_modal_dialog(
+    let _ = run_plugin_modal(
         parent,
         ModalKind::ValidateResult,
         &title,
         (600, 380),
         body.clone(),
         |ctx, cw, ch| {
-            let margin = s(14);
+            let margin = ctx.s(14);
             let content_w = cw - margin * 2;
-            let btn_h = s(32);
-            let copy_w = s(112);
-            let ok_w = s(96);
-            let gap = s(8);
+            let btn_h = ctx.s(32);
+            let copy_w = ctx.s(112);
+            let ok_w = ctx.s(96);
+            let gap = ctx.s(8);
             let btn_y = ch - margin - btn_h;
-            let edit_h = (btn_y - margin - s(12)).max(s(120));
+            let edit_h = (btn_y - margin - ctx.s(12)).max(ctx.s(120));
 
             let edit = ctx.create_child(
                 WS_EX_CLIENTEDGE,

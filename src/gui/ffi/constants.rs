@@ -25,6 +25,7 @@ pub(crate) const CLSCTX_INPROC_SERVER: DWORD = 1;
 pub(crate) const COINIT_APARTMENTTHREADED: DWORD = 0x2;
 pub(crate) const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
 
+pub(crate) const FOS_NOCHANGEDIR: DWORD = 0x0000_0008;
 pub(crate) const FOS_PICKFOLDERS: DWORD = 0x0000_0020;
 pub(crate) const FOS_FORCEFILESYSTEM: DWORD = 0x0000_0040;
 pub(crate) const FOS_PATHMUSTEXIST: DWORD = 0x0000_0800;
@@ -64,7 +65,10 @@ pub(crate) const SWP_NOACTIVATE: UINT = 0x0010;
 // Menu
 pub(crate) const MF_STRING: UINT = 0x0000;
 pub(crate) const MF_POPUP: UINT = 0x0010;
-pub(crate) const IDM_HELP_ABOUT: usize = 40001;
+pub(crate) const MF_SEPARATOR: UINT = 0x0800;
+pub(crate) const IDM_HELP_PORTAL: usize = 40001;
+pub(crate) const IDM_HELP_RELEASES: usize = 40002;
+pub(crate) const IDM_HELP_ABOUT: usize = 40003;
 pub(crate) const GWLP_USERDATA: i32 = -21;
 
 // Control styles
@@ -124,8 +128,6 @@ pub(crate) const WM_GETMINMAXINFO: UINT = 0x0024;
 pub(crate) const WM_SETFONT: UINT = 0x0030;
 pub(crate) const WM_COPYDATA: UINT = 0x004A;
 pub(crate) const WM_NOTIFY: UINT = 0x004E;
-pub(crate) const NM_CLICK: UINT = (-2i32) as UINT;
-pub(crate) const NM_RETURN: UINT = (-4i32) as UINT;
 pub(crate) const WM_KEYDOWN: UINT = 0x0100;
 pub(crate) const WM_CHAR: UINT = 0x0102;
 pub(crate) const WM_SYSKEYDOWN: UINT = 0x0104;
@@ -189,7 +191,6 @@ pub(crate) const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 pub(crate) const ICC_LISTVIEW_CLASSES: DWORD = 0x0000_0001;
 pub(crate) const ICC_TAB_CLASSES: DWORD = 0x0000_0008;
 pub(crate) const ICC_STANDARD_CLASSES: DWORD = 0x0000_4000;
-pub(crate) const ICC_LINK_CLASS: DWORD = 0x0000_8000;
 
 // Tab Control
 pub(crate) const TCS_TABS: DWORD = 0x0000;

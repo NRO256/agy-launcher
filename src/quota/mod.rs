@@ -1,8 +1,7 @@
-mod json;
 mod matching;
 mod time;
 
-use json::extract_json_string_field;
+use crate::json_util::extract_json_string_field;
 pub use matching::{format_quota_for_model, infer_quota_group, min_remaining_pct_for_model};
 pub use time::{format_reset_jst_short, format_reset_local_short};
 
@@ -112,8 +111,8 @@ fn translate_window_label(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::json::decode_json_string_with_len;
     use super::*;
+    use crate::json_util::decode_json_string_with_len;
 
     const SAMPLE_JSON: &str = r#"{"conversation_id":"","status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t37%\t2026-11-20T22:52:50Z\nGemini Models\tFive Hour Limit Remaining\t83%\t2026-11-16T07:57:43Z\nClaude and GPT models\tWeekly Limit Remaining\t100%\t2026-11-23T07:45:35Z\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t2026-11-16T12:45:35Z\nGemini 4 Argon\tGemini 4 Argon Weekly Limit\t91%\t2026-11-22T03:24:51Z\n","duration_seconds":0,"num_turns":0}"#;
 
@@ -286,6 +285,9 @@ mod tests {
         let lone_high = r#"{"status":"SUCCESS","response":"G\uD800\t5h\t80%"}"#;
         let r_high = parse_usage_json(lone_high, 1).expect("lone high surrogate should not panic");
         assert!(r_high.buckets[0].group_name.contains('\u{FFFD}'));
+        let lone_low = r#"{"status":"SUCCESS","response":"G\uDC00\t5h\t80%"}"#;
+        let r_low = parse_usage_json(lone_low, 1).expect("lone low surrogate should not panic");
+        assert!(r_low.buckets[0].group_name.contains('\u{FFFD}'));
 
         // response 欠損
         assert!(parse_usage_json(r#"{"status":"SUCCESS"}"#, 1).is_err());

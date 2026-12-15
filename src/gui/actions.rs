@@ -21,7 +21,7 @@ use super::controls::{
 use super::ffi::*;
 use super::helpers::{
     ask_confirm_default_no, copy_text_to_clipboard, get_combo_item_text, get_window_text,
-    pick_folder_dialog, set_window_text, show_error_dialog,
+    open_external_url, pick_folder_dialog, set_window_text, show_error_dialog,
 };
 use super::theme::{QuotaTone, classify_quota_tone};
 use super::uia_notify::announce_uia;
@@ -217,7 +217,7 @@ pub(super) fn on_catalog_updated(success: bool) {
                 }
                 _ => "モデル一覧: 更新に失敗したためキャッシュを使用中".to_string(),
             };
-            s.set_live_status_prefix(&prefix);
+            s.set_live_status_prefix_with_warn(&prefix, true);
             return (
                 false,
                 Some((s.hwnd_main, s.handles, s.status_text.clone(), prefix)),
@@ -270,7 +270,7 @@ fn apply_reloaded_catalog(mark_live: bool) {
     }
 }
 
-pub(super) fn on_copy_data(_hwnd: HWND, l_param: LPARAM) -> LRESULT {
+pub(super) fn on_copy_data(hwnd: HWND, l_param: LPARAM) -> LRESULT {
     if l_param == 0 {
         return 0;
     }
@@ -291,6 +291,16 @@ pub(super) fn on_copy_data(_hwnd: HWND, l_param: LPARAM) -> LRESULT {
         return 0;
     };
     if let Some(handles) = get_handles_snapshot() {
+        let should_switch_to_launch =
+            with_state(|s| s.active_tab == ActiveTab::Plugins && !s.modal_open).unwrap_or(false);
+        if should_switch_to_launch {
+            if handles.tab_ctrl != 0 {
+                unsafe {
+                    SendMessageW(handles.tab_ctrl, TCM_SETCURSEL, 0, 0);
+                }
+            }
+            super::plugin_actions::switch_active_tab(hwnd, ActiveTab::Launch, true);
+        }
         set_window_text(handles.ws_combo, &resolved);
         update_preview_with_ws(&handles, &resolved);
         if let Some((hwnd_main, status)) = with_state_mut(|s| {
@@ -438,6 +448,16 @@ pub(super) fn on_command(hwnd: HWND, w_param: WPARAM) {
             BN_CLICKED,
         ) => {
             super::plugin_actions::on_plugin_command(hwnd, ctrl_id);
+        }
+        (IDM_HELP_PORTAL, 0) => {
+            open_external_url(hwnd, "公開ポータルサイト", super::about::APP_PORTAL_URL);
+        }
+        (IDM_HELP_RELEASES, 0) => {
+            open_external_url(
+                hwnd,
+                "ダウンロード・リリースページ",
+                super::about::APP_DOWNLOAD_URL,
+            );
         }
         (IDM_HELP_ABOUT, 0) => {
             super::about::show_about_dialog(hwnd);
@@ -587,8 +607,9 @@ pub(super) fn on_drop_files(hwnd: HWND, h_drop: WPARAM) {
     let Some(resolved_dir) = resolve_workspace_path_input(&raw_path) else {
         if let Some(handles) = get_handles_snapshot()
             && let Some((hwnd_main, status)) = with_state_mut(|s| {
-                s.set_live_status_prefix(
+                s.set_live_status_prefix_with_warn(
                     "ドロップされた項目を有効なフォルダとして認識できませんでした",
+                    true,
                 );
                 (s.hwnd_main, s.status_text.clone())
             })

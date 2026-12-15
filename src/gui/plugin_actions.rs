@@ -1,7 +1,8 @@
+use std::cell::Cell;
 use std::path::Path;
 use std::ptr::null;
 
-use crate::app::ActiveTab;
+use crate::app::{ActiveTab, PendingPluginDialog};
 use crate::plugin::validate::{detect_dropped_plugin_dir, validate_plugin_name};
 use crate::plugin::{PluginInfo, PluginListState, PluginOpKind};
 use crate::process::{
@@ -21,6 +22,29 @@ use super::plugin_dialogs::{
 };
 use super::uia_notify::announce_uia;
 use super::wndproc::{get_handles_snapshot, invalidate_ctrl, with_state, with_state_mut};
+
+thread_local! {
+    static REPOPULATING_PLUGIN_LIST: Cell<bool> = const { Cell::new(false) };
+}
+
+struct RepopulatingGuard;
+
+impl RepopulatingGuard {
+    fn enter() -> Self {
+        REPOPULATING_PLUGIN_LIST.with(|c| c.set(true));
+        Self
+    }
+}
+
+impl Drop for RepopulatingGuard {
+    fn drop(&mut self) {
+        REPOPULATING_PLUGIN_LIST.with(|c| c.set(false));
+    }
+}
+
+fn is_repopulating_plugin_list() -> bool {
+    REPOPULATING_PLUGIN_LIST.with(Cell::get)
+}
 
 pub(super) fn switch_active_tab(hwnd: HWND, next_tab: ActiveTab, move_focus: bool) {
     let prep = with_state_mut(|s| {
@@ -196,6 +220,7 @@ fn populate_plugin_listview(listview: HWND, rows: &[PluginListRow], selected_idx
     if listview == 0 {
         return;
     }
+    let _repopulating = RepopulatingGuard::enter();
     unsafe {
         SendMessageW(listview, WM_SETREDRAW, 0, 0);
         SendMessageW(listview, LVM_DELETEALLITEMS, 0, 0);
@@ -282,7 +307,7 @@ pub(super) fn on_plugin_list_updated(hwnd: HWND) {
         } else {
             format!("プラグイン一覧: {count}件")
         };
-        s.set_live_status_prefix(&status_prefix);
+        s.set_live_status_prefix_with_warn(&status_prefix, is_err);
 
         let rows = build_list_rows(s.plugins());
         let sel_idx = s.selected_plugin_index();
@@ -332,7 +357,7 @@ pub(super) fn on_plugin_list_updated(hwnd: HWND) {
 }
 
 pub(super) fn on_plugin_list_notify(_hwnd: HWND, l_param: LPARAM) {
-    if l_param == 0 {
+    if l_param == 0 || is_repopulating_plugin_list() {
         return;
     }
     let nm = unsafe { &*(l_param as *const NMLISTVIEW) };
@@ -566,14 +591,27 @@ pub(super) fn on_plugin_op_done(hwnd: HWND) {
         return;
     };
 
-    let validate_dialog_data = res.validate_report.as_ref().map(|report| {
+    let pending_dialog = if let Some(report) = res.validate_report.as_ref() {
         let label = report.name.clone().unwrap_or_else(|| res.target.clone());
-        (label, report.format_full_report())
-    });
+        Some(PendingPluginDialog::ValidateResult {
+            label,
+            report_text: report.format_full_report(),
+        })
+    } else if !res.success {
+        Some(PendingPluginDialog::Error {
+            title: format!("{}エラー", res.op.label_ja()),
+            message: res.summary.clone(),
+        })
+    } else {
+        None
+    };
 
     let should_refresh = res.success && res.op.requires_list_refresh();
-    let op = res.op;
-    let op_success = res.success;
+    let op_warn = !res.success
+        || res
+            .validate_report
+            .as_ref()
+            .is_some_and(|r| r.error_count() > 0);
     let op_summary = res.summary.clone();
 
     let prep = with_state_mut(|s| {
@@ -582,7 +620,15 @@ pub(super) fn on_plugin_op_done(hwnd: HWND) {
             s.last_validate_report = Some(report);
             s.refresh_plugin_detail_text();
         }
-        s.set_live_status_prefix(&res.summary);
+        s.set_live_status_prefix_with_warn(&res.summary, op_warn);
+        let immediate_dialog = if s.modal_open {
+            if let Some(dlg) = pending_dialog {
+                s.pending_plugin_dialog = Some(dlg);
+            }
+            None
+        } else {
+            pending_dialog
+        };
         let has_sel = s.selected_plugin().is_some();
         let enabled = s.selected_plugin().map(|p| p.enabled);
         (
@@ -591,10 +637,11 @@ pub(super) fn on_plugin_op_done(hwnd: HWND) {
             s.plugin_detail_text.clone(),
             has_sel,
             enabled,
+            immediate_dialog,
         )
     });
 
-    let Some((handles, status_text, detail_text, has_sel, enabled)) = prep else {
+    let Some((handles, status_text, detail_text, has_sel, enabled, immediate_dialog)) = prep else {
         return;
     };
 
@@ -604,15 +651,43 @@ pub(super) fn on_plugin_op_done(hwnd: HWND) {
     sync_plugin_buttons_and_focus(&handles, false, has_sel, enabled);
     announce_uia(hwnd, &op_summary);
 
-    if let Some((label, report_text)) = validate_dialog_data {
-        show_validate_result_dialog(hwnd, &label, &report_text);
-    } else if !op_success {
-        let title = format!("{}エラー", op.label_ja());
-        show_error_dialog(hwnd, &title, &op_summary);
+    if let Some(dlg) = immediate_dialog {
+        present_plugin_dialog(hwnd, dlg);
     }
 
     if should_refresh {
         start_plugin_list_fetch(hwnd, false);
+    }
+}
+
+fn present_plugin_dialog(hwnd: HWND, dialog: PendingPluginDialog) {
+    match dialog {
+        PendingPluginDialog::ValidateResult { label, report_text } => {
+            show_validate_result_dialog(hwnd, &label, &report_text);
+        }
+        PendingPluginDialog::Error { title, message } => {
+            show_error_dialog(hwnd, &title, &message);
+        }
+    }
+}
+
+pub(super) fn flush_pending_plugin_dialog(hwnd: HWND) {
+    if hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 {
+        return;
+    }
+    while let Some(dlg) = with_state_mut(|s| {
+        if s.modal_open {
+            None
+        } else {
+            s.pending_plugin_dialog.take()
+        }
+    })
+    .flatten()
+    {
+        present_plugin_dialog(hwnd, dlg);
+        if unsafe { IsWindow(hwnd) } == 0 {
+            break;
+        }
     }
 }
 
@@ -627,7 +702,10 @@ pub(super) fn on_drop_files_plugin_tab(hwnd: HWND, raw_path: &str) {
         }
         on_plugin_install(hwnd, Some(&plugin_dir));
     } else if let Some((handles, status_text)) = with_state_mut(|s| {
-        s.set_live_status_prefix("ドロップされた項目に plugin.json が見つかりませんでした");
+        s.set_live_status_prefix_with_warn(
+            "ドロップされた項目に plugin.json が見つかりませんでした",
+            true,
+        );
         (s.handles, s.status_text.clone())
     }) {
         set_window_text(handles.status_edit, &status_text);

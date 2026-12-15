@@ -179,7 +179,7 @@ pub fn deserialize_ini(content: &str) -> AppConfig {
     let mut cfg = AppConfig::default();
     let mut indexed_ws: Vec<(usize, String)> = Vec::new();
 
-    for line in content.lines() {
+    for line in content.trim_start_matches('\u{FEFF}').lines() {
         let trimmed = line.trim_end_matches('\r');
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
@@ -342,6 +342,12 @@ mod tests {
         let ini = "workspace_0=C:\\Work\\alpha\\\nworkspace_1=C:\\Work\\alpha\n";
         let loaded = deserialize_ini(ini);
         assert_eq!(loaded.workspaces, vec![r"C:\Work\alpha"]);
+
+        // UTF-8 BOM 付き INI でも先頭キーが欠落せず読み込まれること
+        let bom_ini = "\u{FEFF}last_model=Gemini 4 Hydrogen\nsandbox=true\n";
+        let bom_loaded = deserialize_ini(bom_ini);
+        assert_eq!(bom_loaded.last_model, "Gemini 4 Hydrogen");
+        assert!(bom_loaded.sandbox);
     }
 
     #[test]

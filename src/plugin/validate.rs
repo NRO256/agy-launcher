@@ -71,7 +71,19 @@ pub fn detect_dropped_plugin_dir(raw_path: &str) -> Option<String> {
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("plugin.json"))
     {
-        path.parent().filter(|p| !p.as_os_str().is_empty())?
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
+        let is_meta_subdir = parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| {
+                n.eq_ignore_ascii_case(".antigravity-plugin")
+                    || n.eq_ignore_ascii_case(".gemini-plugin")
+            });
+        if is_meta_subdir {
+            parent.parent().filter(|p| !p.as_os_str().is_empty())?
+        } else {
+            parent
+        }
     } else {
         return None;
     };
@@ -205,13 +217,30 @@ mod tests {
         let nested = make_temp_dir("drop_nested");
         let antigravity_dir = nested.join(".antigravity-plugin");
         std::fs::create_dir_all(&antigravity_dir).unwrap();
-        std::fs::write(antigravity_dir.join("plugin.json"), "{}").unwrap();
+        let nested_manifest = antigravity_dir.join("plugin.json");
+        std::fs::write(&nested_manifest, "{}").unwrap();
         assert_eq!(
             detect_dropped_plugin_dir(&nested.to_string_lossy()).as_deref(),
             Some(nested.to_string_lossy().as_ref())
         );
+        // .antigravity-plugin/plugin.json 自体のドロップでもプラグインルートを返すこと
+        assert_eq!(
+            detect_dropped_plugin_dir(&nested_manifest.to_string_lossy()).as_deref(),
+            Some(nested.to_string_lossy().as_ref())
+        );
+
+        let gemini_nested = make_temp_dir("drop_gemini");
+        let gemini_dir = gemini_nested.join(".gemini-plugin");
+        std::fs::create_dir_all(&gemini_dir).unwrap();
+        let gemini_manifest = gemini_dir.join("plugin.json");
+        std::fs::write(&gemini_manifest, "{}").unwrap();
+        assert_eq!(
+            detect_dropped_plugin_dir(&gemini_manifest.to_string_lossy()).as_deref(),
+            Some(gemini_nested.to_string_lossy().as_ref())
+        );
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&nested);
+        let _ = std::fs::remove_dir_all(&gemini_nested);
     }
 }

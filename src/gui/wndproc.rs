@@ -294,13 +294,11 @@ fn on_ctl_color_static(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) -> LRESULT 
             s.current_quota_min_pct(),
             matches!(s.quota_state, QuotaState::Failed(_)),
         );
-        let status_warn =
-            s.status_text.contains("失敗") || s.status_text.contains("認識できませんでした");
         (
             s.handles,
             quota_tone,
             s.preview_has_error,
-            status_warn,
+            s.status_is_warn,
             s.dangerously_skip_permissions,
         )
     });
@@ -386,33 +384,46 @@ fn on_dpi_changed(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) {
 
     let new_ui_font = create_ui_font(new_dpi);
     let new_mono_font = create_mono_font(new_dpi);
-    let (active_ui_font, active_mono_font) = UI_RESOURCES.with(|cell| {
-        if let Ok(mut res) = cell.try_borrow_mut() {
-            if new_ui_font != 0 {
-                if res.h_ui_font != 0 {
-                    unsafe {
-                        DeleteObject(res.h_ui_font);
+    let (active_ui_font, active_mono_font, old_ui_font, old_mono_font) =
+        UI_RESOURCES.with(|cell| {
+            if let Ok(mut res) = cell.try_borrow_mut() {
+                let old_ui = if new_ui_font != 0 {
+                    std::mem::replace(&mut res.h_ui_font, new_ui_font)
+                } else {
+                    0
+                };
+                let old_mono = if new_mono_font != 0 {
+                    std::mem::replace(&mut res.h_mono_font, new_mono_font)
+                } else {
+                    0
+                };
+                (res.h_ui_font, res.h_mono_font, old_ui, old_mono)
+            } else {
+                unsafe {
+                    if new_ui_font != 0 {
+                        DeleteObject(new_ui_font);
+                    }
+                    if new_mono_font != 0 {
+                        DeleteObject(new_mono_font);
                     }
                 }
-                res.h_ui_font = new_ui_font;
+                (0, 0, 0, 0)
             }
-            if new_mono_font != 0 {
-                if res.h_mono_font != 0 {
-                    unsafe {
-                        DeleteObject(res.h_mono_font);
-                    }
-                }
-                res.h_mono_font = new_mono_font;
-            }
-            (res.h_ui_font, res.h_mono_font)
-        } else {
-            (new_ui_font, new_mono_font)
-        }
-    });
+        });
 
     if let Some(handles) = get_handles_snapshot() {
         apply_fonts(&handles, active_ui_font, active_mono_font);
         layout_controls(&handles, client_w, client_h, new_dpi);
+    }
+
+    // 全コントロールへ新フォントを適用した後に旧フォントを破棄する
+    unsafe {
+        if old_ui_font != 0 {
+            DeleteObject(old_ui_font);
+        }
+        if old_mono_font != 0 {
+            DeleteObject(old_mono_font);
+        }
     }
 }
 

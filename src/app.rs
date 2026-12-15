@@ -2,7 +2,6 @@ use crate::catalog::{Catalog, EffortOption, ModelGroup};
 use crate::command::{LaunchSpec, build_preview_command, validate_workspace_str};
 use crate::config::{AppConfig, DataPaths, atomic_write_file};
 use crate::gui::controls::ControlHandles;
-use crate::gui::ffi::HFONT;
 use crate::gui::theme::{QuotaTone, classify_quota_tone};
 use crate::plugin::{PluginInfo, PluginListState, PluginValidateReport};
 use crate::quota::{QuotaReport, format_quota_for_model, min_remaining_pct_for_model};
@@ -27,6 +26,12 @@ pub struct ModeItem {
     pub flag_value: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingPluginDialog {
+    ValidateResult { label: String, report_text: String },
+    Error { title: String, message: String },
+}
+
 pub struct AppState {
     pub hwnd_main: isize,
     pub config: AppConfig,
@@ -45,10 +50,10 @@ pub struct AppState {
     pub pending_catalog_reload: bool,
     pub preview_has_error: bool,
     pub status_text: String,
+    pub status_is_warn: bool,
     pub quota_state: QuotaState,
     pub quota_announce_on_complete: bool,
     pub handles: ControlHandles,
-    pub h_font: HFONT,
     pub active_tab: ActiveTab,
     pub plugin_list_state: PluginListState,
     pub selected_plugin_name: Option<String>,
@@ -57,6 +62,7 @@ pub struct AppState {
     pub plugin_loaded_once: bool,
     pub last_validate_report: Option<PluginValidateReport>,
     pub modal_open: bool,
+    pub pending_plugin_dialog: Option<PendingPluginDialog>,
 }
 
 impl AppState {
@@ -80,10 +86,10 @@ impl AppState {
             pending_catalog_reload: false,
             preview_has_error: false,
             status_text: String::new(),
+            status_is_warn: false,
             quota_state: QuotaState::Loading,
             quota_announce_on_complete: false,
             handles: ControlHandles::default(),
-            h_font: 0,
             active_tab: ActiveTab::Launch,
             plugin_list_state: PluginListState::Idle,
             selected_plugin_name: None,
@@ -92,6 +98,7 @@ impl AppState {
             plugin_loaded_once: false,
             last_validate_report: None,
             modal_open: false,
+            pending_plugin_dialog: None,
         };
         state.apply_initial_selection();
         state.status_text = state.format_catalog_status();
@@ -220,6 +227,7 @@ impl AppState {
 
         self.selected_mode_idx = self.find_mode_index(&prev_mode_val);
         self.status_text = self.format_catalog_status();
+        self.status_is_warn = false;
     }
 
     pub fn build_launch_spec(&self, workspace_input: &str) -> Result<LaunchSpec, String> {
@@ -295,7 +303,12 @@ impl AppState {
     }
 
     pub fn set_live_status_prefix(&mut self, prefix: &str) {
+        self.set_live_status_prefix_with_warn(prefix, false);
+    }
+
+    pub fn set_live_status_prefix_with_warn(&mut self, prefix: &str, is_warn: bool) {
         self.status_text = self.format_status(prefix);
+        self.status_is_warn = is_warn;
     }
 
     pub fn initial_status_label(&self) -> String {
@@ -485,7 +498,11 @@ mod tests {
             .expect("valid spec");
         assert_eq!(spec_default.effort, None);
 
-        state.selected_effort_idx = 2; // Medium
+        let medium_idx = state
+            .current_model()
+            .and_then(|m| m.efforts.iter().position(|e| e.label == "Medium"))
+            .expect("Medium effort exists");
+        state.selected_effort_idx = medium_idx;
         let spec_medium = state
             .build_launch_spec("C:\\Antigravity")
             .expect("valid spec");
@@ -604,5 +621,31 @@ mod tests {
             fetched_at_unix: 0,
         });
         assert!(!state.format_current_quota_text().starts_with('['));
+    }
+
+    #[test]
+    fn test_status_warn_flag_and_pending_plugin_dialog_state() {
+        let mut state = AppState::new(AppConfig::default(), Catalog::fallback(), test_paths());
+        assert!(!state.status_is_warn);
+        assert!(state.pending_plugin_dialog.is_none());
+
+        state.set_live_status_prefix_with_warn(
+            "ドロップされた項目に plugin.json が見つかりませんでした",
+            true,
+        );
+        assert!(state.status_is_warn);
+
+        state.set_live_status_prefix("プラグイン一覧: 2件");
+        assert!(!state.status_is_warn);
+
+        state.pending_plugin_dialog = Some(PendingPluginDialog::Error {
+            title: "検証エラー".to_string(),
+            message: "詳細エラー".to_string(),
+        });
+        assert!(matches!(
+            state.pending_plugin_dialog.take(),
+            Some(PendingPluginDialog::Error { .. })
+        ));
+        assert!(state.pending_plugin_dialog.is_none());
     }
 }

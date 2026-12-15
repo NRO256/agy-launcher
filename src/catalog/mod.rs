@@ -60,7 +60,7 @@ pub struct Catalog {
 pub const CACHE_TTL_SECS: u64 = 12 * 60 * 60;
 
 const KNOWN_EFFORT_ORDER: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-pub(super) const DEFAULT_HELP_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+pub(super) const DEFAULT_HELP_EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
 pub(super) const DEFAULT_HELP_MODES: &[&str] = &["accept-edits", "auto", "plan"];
 
 pub(super) fn strings_from_slice(slice: &[&str]) -> Vec<String> {

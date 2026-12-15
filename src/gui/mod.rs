@@ -3,6 +3,7 @@ pub(crate) mod actions;
 pub(crate) mod controls;
 pub(crate) mod ffi;
 pub(crate) mod helpers;
+pub(crate) mod modal;
 pub(crate) mod plugin_actions;
 pub(crate) mod plugin_dialogs;
 pub(crate) mod theme;
@@ -53,11 +54,24 @@ fn create_main_menu() -> HMENU {
         }
         return 0;
     }
+    let portal_label = to_wide("公開ポータルサイトを開く(&P)...");
+    let releases_label = to_wide("ダウンロード・リリースページを開く(&R)...");
     let about_label = to_wide("バージョン情報(&A)...");
     let help_label = to_wide("ヘルプ(&H)");
-    let ok_item = unsafe { AppendMenuW(h_help, MF_STRING, IDM_HELP_ABOUT, about_label.as_ptr()) };
+    let ok_portal =
+        unsafe { AppendMenuW(h_help, MF_STRING, IDM_HELP_PORTAL, portal_label.as_ptr()) };
+    let ok_releases = unsafe {
+        AppendMenuW(
+            h_help,
+            MF_STRING,
+            IDM_HELP_RELEASES,
+            releases_label.as_ptr(),
+        )
+    };
+    let ok_sep = unsafe { AppendMenuW(h_help, MF_SEPARATOR, 0, null()) };
+    let ok_about = unsafe { AppendMenuW(h_help, MF_STRING, IDM_HELP_ABOUT, about_label.as_ptr()) };
     let ok_popup = unsafe { AppendMenuW(h_menu, MF_POPUP, h_help as usize, help_label.as_ptr()) };
-    if ok_item == 0 || ok_popup == 0 {
+    if ok_portal == 0 || ok_releases == 0 || ok_sep == 0 || ok_about == 0 || ok_popup == 0 {
         unsafe {
             if ok_popup == 0 {
                 DestroyMenu(h_help);
@@ -146,7 +160,7 @@ pub fn run_gui() -> Result<(), String> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let icc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as DWORD,
-            dwICC: ICC_STANDARD_CLASSES | ICC_LINK_CLASS | ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES,
+            dwICC: ICC_STANDARD_CLASSES | ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES,
         };
         InitCommonControlsEx(&raw const icc);
     }
