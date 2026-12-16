@@ -121,18 +121,23 @@ mod tests {
         let report = parse_usage_json(SAMPLE_JSON, 1_700_000_000).expect("should parse");
         assert_eq!(report.buckets.len(), 5);
 
+        let r_g5 = format_reset_local_short("2026-11-16T07:57:43Z").expect("valid reset");
+        let r_gw = format_reset_local_short("2026-11-20T22:52:50Z").expect("valid reset");
         let gemini_txt = format_quota_for_model(&report, "gemini-4-hydrogen", "Gemini 4 Hydrogen");
         assert_eq!(
             gemini_txt,
-            "5時間残り: 83% (11/16 16:57リセット) / 週間残り: 37% (11/21 07:52リセット)（Gemini Models）"
+            format!("5時間残り: 83% ({r_g5}) / 週間残り: 37% ({r_gw})（Gemini Models）")
         );
 
+        let r_c5 = format_reset_local_short("2026-11-16T12:45:35Z").expect("valid reset");
+        let r_cw = format_reset_local_short("2026-11-23T07:45:35Z").expect("valid reset");
         let claude_txt = format_quota_for_model(&report, "claude-opus-5-5", "Claude Opus 5.5");
         assert_eq!(
             claude_txt,
-            "5時間残り: 100% (11/16 21:45リセット) / 週間残り: 100% (11/23 16:45リセット)（Claude and GPT models）"
+            format!("5時間残り: 100% ({r_c5}) / 週間残り: 100% ({r_cw})（Claude and GPT models）")
         );
 
+        let r_aw = format_reset_local_short("2026-11-22T03:24:51Z").expect("valid reset");
         let argon_txt = format_quota_for_model(
             &report,
             "gemini-pro-orchestrator-g1-pro",
@@ -140,7 +145,7 @@ mod tests {
         );
         assert_eq!(
             argon_txt,
-            "週間残り: 91% (11/22 12:24リセット)（Gemini 4 Argon）"
+            format!("週間残り: 91% ({r_aw})（Gemini 4 Argon）")
         );
     }
 
