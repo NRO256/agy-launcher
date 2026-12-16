@@ -8,10 +8,13 @@ use crate::plugin::validate::{validate_import_source, validate_install_target};
 use super::controls::{get_combo_sel, set_combo_items};
 use super::ffi::*;
 use super::helpers::{
-    copy_text_to_clipboard, get_combo_item_text, get_window_text, pick_folder_dialog_with_title,
-    set_window_text, show_error_dialog, to_wide,
+    copy_text_to_clipboard, get_combo_item_text, get_window_dpi, get_window_text,
+    pick_folder_dialog_with_title, scale_dpi, set_window_text, show_error_dialog, to_wide,
 };
-use super::modal::{ModalCtx, ModalLoopOptions, run_modal_window};
+use super::modal::{
+    ModalCtx, ModalLoopOptions, ModalWindowSpec, handle_modal_theme_message, run_modal_window,
+};
+use super::uia_notify::announce_uia;
 
 const PLUGIN_MODAL_CLASS: &str = "AgyLauncherPluginModalClass";
 static REGISTER_MODAL_CLASS: Once = Once::new();
@@ -19,6 +22,7 @@ static REGISTER_MODAL_CLASS: Once = Once::new();
 const IDC_MODAL_INPUT: usize = 4001;
 const IDC_MODAL_BROWSE: usize = 4002;
 const IDC_MODAL_COPY: usize = 4003;
+const IDC_MODAL_COPY_STATUS: usize = 4004;
 
 #[derive(Clone, Copy)]
 enum ModalKind {
@@ -31,6 +35,9 @@ struct ModalDialogState {
     kind: ModalKind,
     closed: Cell<bool>,
     input_hwnd: HWND,
+    copy_status_hwnd: HWND,
+    copy_btn_hwnd: HWND,
+    ok_btn_hwnd: HWND,
     result_text: RefCell<Option<String>>,
     copy_source: String,
 }
@@ -50,9 +57,100 @@ unsafe extern "system" fn plugin_modal_wnd_proc(
     }
 }
 
+fn layout_validate_modal(hwnd: HWND, st: &ModalDialogState, cw: i32, ch: i32) {
+    let dpi = get_window_dpi(hwnd);
+    let s = |v: i32| scale_dpi(v, dpi);
+    let margin = s(14);
+    let content_w = (cw - margin * 2).max(s(240));
+    let btn_h = s(32);
+    let copy_w = s(112);
+    let ok_w = s(96);
+    let gap = s(8);
+    let btn_y = (ch - margin - btn_h).max(margin + s(132));
+    let edit_h = (btn_y - margin - s(12)).max(s(120));
+    let status_w = (content_w - ok_w - copy_w - gap * 2).max(s(80));
+
+    unsafe {
+        if st.input_hwnd != 0 {
+            MoveWindow(st.input_hwnd, margin, margin, content_w, edit_h, 1);
+        }
+        if st.copy_status_hwnd != 0 {
+            MoveWindow(
+                st.copy_status_hwnd,
+                margin,
+                btn_y + s(4),
+                status_w,
+                s(24),
+                1,
+            );
+        }
+        if st.copy_btn_hwnd != 0 {
+            MoveWindow(
+                st.copy_btn_hwnd,
+                cw - margin - ok_w - gap - copy_w,
+                btn_y,
+                copy_w,
+                btn_h,
+                1,
+            );
+        }
+        if st.ok_btn_hwnd != 0 {
+            MoveWindow(st.ok_btn_hwnd, cw - margin - ok_w, btn_y, ok_w, btn_h, 1);
+        }
+    }
+}
+
 fn handle_modal_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
+    if let Some(res) = handle_modal_theme_message(hwnd, msg, w_param, l_param) {
+        return res;
+    }
     match msg {
         DM_GETDEFID => (DC_HASDEFID << 16) | (IDOK as LRESULT),
+        WM_GETMINMAXINFO => {
+            if l_param != 0 {
+                let ptr =
+                    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ModalDialogState;
+                if !ptr.is_null() && matches!(unsafe { (*ptr).kind }, ModalKind::ValidateResult) {
+                    let dpi = get_window_dpi(hwnd);
+                    let mut min_rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: scale_dpi(460, dpi),
+                        bottom: scale_dpi(280, dpi),
+                    };
+                    let style = WS_POPUP
+                        | WS_CAPTION
+                        | WS_SYSMENU
+                        | WS_THICKFRAME
+                        | WS_MAXIMIZEBOX
+                        | WS_CLIPCHILDREN;
+                    unsafe {
+                        AdjustWindowRectExForDpi(&raw mut min_rc, style, 0, 0, dpi);
+                        let mmi = &mut *(l_param as *mut MINMAXINFO);
+                        mmi.ptMinTrackSize.x = min_rc.right - min_rc.left;
+                        mmi.ptMinTrackSize.y = min_rc.bottom - min_rc.top;
+                    }
+                }
+            }
+            0
+        }
+        WM_SIZE => {
+            if w_param != SIZE_MINIMIZED {
+                let ptr =
+                    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ModalDialogState;
+                if !ptr.is_null() {
+                    let st = unsafe { &*ptr };
+                    if matches!(st.kind, ModalKind::ValidateResult) {
+                        let cw = (l_param & 0xFFFF) as i16 as i32;
+                        let ch = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+                        if cw > 0 && ch > 0 {
+                            layout_validate_modal(hwnd, st, cw, ch);
+                        }
+                    }
+                }
+            }
+            0
+        }
         WM_CLOSE => {
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ModalDialogState;
             if !ptr.is_null() {
@@ -92,16 +190,13 @@ fn handle_modal_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM)
                 (IDC_MODAL_COPY, BN_CLICKED) => {
                     match copy_text_to_clipboard(hwnd, &st.copy_source) {
                         Ok(()) => {
-                            let title = to_wide("検証結果");
-                            let msg = to_wide("検証結果をクリップボードにコピーしました。");
-                            unsafe {
-                                MessageBoxW(
-                                    hwnd,
-                                    msg.as_ptr(),
-                                    title.as_ptr(),
-                                    MB_OK | MB_ICONINFORMATION,
+                            if st.copy_status_hwnd != 0 {
+                                set_window_text(
+                                    st.copy_status_hwnd,
+                                    "クリップボードにコピーしました",
                                 );
                             }
+                            announce_uia(hwnd, "検証結果をクリップボードにコピーしました");
                         }
                         Err(err) => show_error_dialog(hwnd, "コピーエラー", &err),
                     }
@@ -185,20 +280,25 @@ fn run_plugin_modal<F>(
     kind: ModalKind,
     title: &str,
     client_size_96: (i32, i32),
+    resizable: bool,
     copy_source: String,
     build_controls: F,
 ) -> Option<String>
 where
-    F: FnOnce(&ModalCtx, i32, i32) -> (HWND, HWND),
+    F: FnOnce(&ModalCtx, i32, i32) -> (HWND, HWND, HWND, HWND, HWND),
 {
     let class_w = ensure_modal_class();
     run_modal_window(
-        parent,
-        &class_w,
-        title,
-        client_size_96,
+        ModalWindowSpec {
+            parent,
+            class_w: &class_w,
+            title,
+            client_size_96,
+            resizable,
+        },
         |ctx, cw, ch| {
-            let (input_hwnd, initial_focus) = build_controls(ctx, cw, ch);
+            let (input_hwnd, initial_focus, copy_status_hwnd, copy_btn_hwnd, ok_btn_hwnd) =
+                build_controls(ctx, cw, ch);
             let opts = match kind {
                 ModalKind::Install => ModalLoopOptions {
                     initial_focus,
@@ -224,6 +324,9 @@ where
                     kind,
                     closed: Cell::new(false),
                     input_hwnd,
+                    copy_status_hwnd,
+                    copy_btn_hwnd,
+                    ok_btn_hwnd,
                     result_text: RefCell::new(None),
                     copy_source,
                 },
@@ -247,6 +350,7 @@ pub(crate) fn show_install_plugin_dialog(
         ModalKind::Install,
         "プラグインのインストール",
         (560, 148),
+        false,
         String::new(),
         |ctx, cw, _ch| {
             let margin = ctx.s(14);
@@ -270,10 +374,10 @@ pub(crate) fn show_install_plugin_dialog(
             );
             let row_y = margin + label_h + ctx.s(4);
             let input_edit = ctx.create_child(
-                WS_EX_CLIENTEDGE,
+                0,
                 "EDIT",
                 &init_val,
-                WS_TABSTOP | ES_AUTOHSCROLL,
+                WS_TABSTOP | ES_AUTOHSCROLL | WS_BORDER,
                 (margin, row_y, edit_w, ctrl_h),
                 IDC_MODAL_INPUT,
             );
@@ -306,7 +410,7 @@ pub(crate) fn show_install_plugin_dialog(
             unsafe {
                 SendMessageW(input_edit, EM_SETSEL, 0, -1);
             }
-            (input_edit, input_edit)
+            (input_edit, input_edit, 0, 0, 0)
         },
     )
 }
@@ -317,6 +421,7 @@ pub(crate) fn show_import_plugin_dialog(parent: HWND) -> Option<String> {
         ModalKind::Import,
         "プラグインのインポート",
         (540, 148),
+        false,
         String::new(),
         |ctx, cw, _ch| {
             let margin = ctx.s(14);
@@ -374,7 +479,7 @@ pub(crate) fn show_import_plugin_dialog(parent: HWND) -> Option<String> {
                 (cw - margin - cancel_w, btn_y, cancel_w, btn_h),
                 IDCANCEL,
             );
-            (combo, combo)
+            (combo, combo, 0, 0, 0)
         },
     )
 }
@@ -388,6 +493,7 @@ pub(crate) fn show_validate_result_dialog(parent: HWND, plugin_label: &str, repo
         ModalKind::ValidateResult,
         &title,
         (600, 380),
+        true,
         body.clone(),
         |ctx, cw, ch| {
             let margin = ctx.s(14);
@@ -398,12 +504,19 @@ pub(crate) fn show_validate_result_dialog(parent: HWND, plugin_label: &str, repo
             let gap = ctx.s(8);
             let btn_y = ch - margin - btn_h;
             let edit_h = (btn_y - margin - ctx.s(12)).max(ctx.s(120));
+            let status_w = (content_w - ok_w - copy_w - gap * 2).max(ctx.s(80));
 
             let edit = ctx.create_child(
-                WS_EX_CLIENTEDGE,
+                0,
                 "EDIT",
                 &body,
-                WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+                WS_TABSTOP
+                    | WS_VSCROLL
+                    | WS_HSCROLL
+                    | ES_MULTILINE
+                    | ES_READONLY
+                    | ES_AUTOVSCROLL
+                    | WS_BORDER,
                 (margin, margin, content_w, edit_h),
                 IDC_MODAL_INPUT,
             );
@@ -412,7 +525,15 @@ pub(crate) fn show_validate_result_dialog(parent: HWND, plugin_label: &str, repo
                 SendMessageW(edit, EM_SETSEL, 0, 0);
             }
 
-            let _copy_btn = ctx.create_child(
+            let copy_status = ctx.create_child(
+                0,
+                "STATIC",
+                "",
+                SS_LEFT | SS_CENTERIMAGE,
+                (margin, btn_y + ctx.s(4), status_w, ctx.s(24)),
+                IDC_MODAL_COPY_STATUS,
+            );
+            let copy_btn = ctx.create_child(
                 0,
                 "BUTTON",
                 "コピー(&Y)",
@@ -420,7 +541,7 @@ pub(crate) fn show_validate_result_dialog(parent: HWND, plugin_label: &str, repo
                 (cw - margin - ok_w - gap - copy_w, btn_y, copy_w, btn_h),
                 IDC_MODAL_COPY,
             );
-            let _ok_btn = ctx.create_child(
+            let ok_btn = ctx.create_child(
                 0,
                 "BUTTON",
                 "OK",
@@ -428,7 +549,7 @@ pub(crate) fn show_validate_result_dialog(parent: HWND, plugin_label: &str, repo
                 (cw - margin - ok_w, btn_y, ok_w, btn_h),
                 IDOK,
             );
-            (edit, edit)
+            (edit, edit, copy_status, copy_btn, ok_btn)
         },
     );
 }

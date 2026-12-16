@@ -6,8 +6,11 @@ use super::helpers::{
     calc_modal_pos, get_window_dpi, move_focus_next_tab_item, scale_dpi, to_wide,
 };
 use super::is_key_down;
-use super::theme::create_ui_font;
-use super::wndproc::APP_STATE;
+use super::theme::{
+    ThemePalette, apply_control_theme, apply_window_dwm_attributes, create_ui_font, is_dark_mode,
+    is_high_contrast,
+};
+use super::wndproc::{APP_STATE, get_theme_brushes_snapshot};
 
 pub(crate) struct ModalOpenGuard;
 
@@ -50,6 +53,8 @@ pub(crate) struct ModalCtx {
     pub h_inst: HINSTANCE,
     pub font: HFONT,
     pub dpi: u32,
+    pub high_contrast: bool,
+    pub dark_mode: bool,
 }
 
 impl ModalCtx {
@@ -84,12 +89,95 @@ impl ModalCtx {
                 null_mut(),
             )
         };
-        if child != 0 && self.font != 0 {
-            unsafe {
-                SendMessageW(child, WM_SETFONT, self.font as WPARAM, 1);
+        if child != 0 {
+            if self.font != 0 {
+                unsafe {
+                    SendMessageW(child, WM_SETFONT, self.font as WPARAM, 1);
+                }
+            }
+            if !class_name.eq_ignore_ascii_case("STATIC") {
+                apply_control_theme(child, self.high_contrast, self.dark_mode);
             }
         }
         child
+    }
+}
+
+pub(crate) fn handle_modal_theme_message(
+    hwnd: HWND,
+    msg: UINT,
+    w_param: WPARAM,
+    _l_param: LPARAM,
+) -> Option<LRESULT> {
+    if is_high_contrast() {
+        return None;
+    }
+    let (dark_mode, bg_brush, surface_brush, readonly_brush) = get_theme_brushes_snapshot()?;
+    let palette = ThemePalette::for_mode(dark_mode);
+    match msg {
+        WM_ERASEBKGND => {
+            if bg_brush != 0 {
+                let hdc = w_param as HDC;
+                let mut rc = RECT::default();
+                unsafe {
+                    if GetClientRect(hwnd, &raw mut rc) != 0 {
+                        FillRect(hdc, &raw const rc, bg_brush);
+                        return Some(1);
+                    }
+                }
+            }
+            None
+        }
+        WM_CTLCOLORSTATIC => {
+            let hdc = w_param as HDC;
+            let ctrl = _l_param as HWND;
+            let mut is_edit = false;
+            if ctrl != 0 {
+                // EDIT (ES_READONLY) は WM_CTLCOLORSTATIC で来るため、背景を readonly_brush にする
+                let style = unsafe { GetWindowLongPtrW(ctrl, -16) } as DWORD;
+                if (style & ES_READONLY) != 0 && (style & WS_BORDER) != 0 {
+                    is_edit = true;
+                }
+            }
+            if is_edit && readonly_brush != 0 {
+                unsafe {
+                    SetTextColor(hdc, palette.text_color);
+                    SetBkColor(hdc, palette.readonly_bg_color);
+                }
+                return Some(readonly_brush);
+            }
+            if bg_brush != 0 {
+                unsafe {
+                    SetTextColor(hdc, palette.text_color);
+                    SetBkColor(hdc, palette.bg_color);
+                }
+                return Some(bg_brush);
+            }
+            None
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            if surface_brush != 0 {
+                let hdc = w_param as HDC;
+                unsafe {
+                    SetTextColor(hdc, palette.text_color);
+                    SetBkColor(hdc, palette.surface_color);
+                }
+                return Some(surface_brush);
+            }
+            None
+        }
+        WM_CTLCOLORBTN => {
+            if bg_brush != 0 {
+                let hdc = w_param as HDC;
+                unsafe {
+                    SetTextColor(hdc, palette.text_color);
+                    SetBkColor(hdc, palette.bg_color);
+                }
+                return Some(bg_brush);
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -119,11 +207,16 @@ fn is_ctrl_a_target(opts: &ModalLoopOptions, hwnd: HWND) -> bool {
     false
 }
 
+pub(crate) struct ModalWindowSpec<'a> {
+    pub parent: HWND,
+    pub class_w: &'a [u16],
+    pub title: &'a str,
+    pub client_size_96: (i32, i32),
+    pub resizable: bool,
+}
+
 pub(crate) fn run_modal_window<S, B, C, E, R>(
-    parent: HWND,
-    class_w: &[u16],
-    title: &str,
-    client_size_96: (i32, i32),
+    spec: ModalWindowSpec<'_>,
     build: B,
     is_closed: C,
     extract_result: E,
@@ -133,12 +226,23 @@ where
     C: Fn(&S) -> bool,
     E: FnOnce(S) -> R,
 {
+    let ModalWindowSpec {
+        parent,
+        class_w,
+        title,
+        client_size_96,
+        resizable,
+    } = spec;
     let modal_guard = ModalOpenGuard::acquire()?;
     let h_inst = unsafe { GetModuleHandleW(null_mut()) };
     let prev_focus = unsafe { GetFocus() };
     let dpi = get_window_dpi(parent);
-    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-    let ex_style = WS_EX_DLGMODALFRAME;
+    let style = if resizable {
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_CLIPCHILDREN
+    } else {
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN
+    };
+    let ex_style = if resizable { 0 } else { WS_EX_DLGMODALFRAME };
 
     let client_w = scale_dpi(client_size_96.0, dpi);
     let client_h = scale_dpi(client_size_96.1, dpi);
@@ -176,12 +280,18 @@ where
         return None;
     }
 
+    let high_contrast = is_high_contrast();
+    let dark_mode = is_dark_mode(high_contrast);
+    apply_window_dwm_attributes(dlg, dark_mode);
+
     let h_font = create_ui_font(dpi);
     let ctx = ModalCtx {
         parent: dlg,
         h_inst,
         font: h_font,
         dpi,
+        high_contrast,
+        dark_mode,
     };
     let (state, opts) = build(&ctx, client_w, client_h);
 

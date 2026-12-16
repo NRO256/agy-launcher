@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
 use crate::app::{ActiveTab, AppState, QuotaState};
 use crate::catalog::{load_catalog_from_cache, load_catalog_from_cache_as_live};
@@ -23,9 +23,11 @@ use super::helpers::{
     ask_confirm_default_no, copy_text_to_clipboard, get_combo_item_text, get_window_text,
     open_external_url, pick_folder_dialog, set_window_text, show_error_dialog,
 };
-use super::theme::{QuotaTone, classify_quota_tone};
+use super::theme::{QuotaTone, StatusTone, classify_quota_tone};
 use super::uia_notify::announce_uia;
-use super::wndproc::{get_handles_snapshot, invalidate_ctrl, with_state, with_state_mut};
+use super::wndproc::{
+    IDT_STATUS_REVERT, get_handles_snapshot, invalidate_ctrl, with_state, with_state_mut,
+};
 
 struct CatalogComboSnapshot {
     handles: ControlHandles,
@@ -76,6 +78,56 @@ impl CatalogComboSnapshot {
     }
 }
 
+pub(super) fn sync_launch_control_enabled_states(
+    handles: &ControlHandles,
+    skip_perm: bool,
+    is_refreshing: bool,
+) {
+    let cur_focus = unsafe { GetFocus() };
+    if skip_perm && cur_focus != 0 && cur_focus == handles.mode_combo && handles.skip_perm_chk != 0
+    {
+        unsafe {
+            SetFocus(handles.skip_perm_chk);
+        }
+    }
+    if is_refreshing
+        && cur_focus != 0
+        && cur_focus == handles.model_refresh
+        && handles.model_combo != 0
+    {
+        unsafe {
+            SetFocus(handles.model_combo);
+        }
+    }
+    unsafe {
+        if handles.mode_combo != 0 {
+            EnableWindow(handles.mode_combo, i32::from(!skip_perm));
+        }
+        if handles.mode_label != 0 {
+            EnableWindow(handles.mode_label, i32::from(!skip_perm));
+        }
+        if handles.model_refresh != 0 {
+            EnableWindow(handles.model_refresh, i32::from(!is_refreshing));
+        }
+    }
+}
+
+pub(super) fn schedule_status_revert(hwnd: HWND) {
+    if hwnd != 0 {
+        unsafe {
+            SetTimer(hwnd, IDT_STATUS_REVERT, 5_000, null());
+        }
+    }
+}
+
+pub(super) fn cancel_status_revert(hwnd: HWND) {
+    if hwnd != 0 {
+        unsafe {
+            KillTimer(hwnd, IDT_STATUS_REVERT);
+        }
+    }
+}
+
 pub(super) fn sync_all_controls_from_state() {
     let snapshot = with_state(|s| {
         (
@@ -84,10 +136,13 @@ pub(super) fn sync_all_controls_from_state() {
             s.continue_session,
             s.sandbox,
             s.dangerously_skip_permissions,
+            s.is_refreshing,
         )
     });
 
-    let Some((catalog_ui, ws_items, continue_session, sandbox, skip_perm)) = snapshot else {
+    let Some((catalog_ui, ws_items, continue_session, sandbox, skip_perm, is_refreshing)) =
+        snapshot
+    else {
         return;
     };
 
@@ -96,6 +151,7 @@ pub(super) fn sync_all_controls_from_state() {
     set_checkbox(catalog_ui.handles.continue_chk, continue_session);
     set_checkbox(catalog_ui.handles.sandbox_chk, sandbox);
     set_checkbox(catalog_ui.handles.skip_perm_chk, skip_perm);
+    sync_launch_control_enabled_states(&catalog_ui.handles, skip_perm, is_refreshing);
     update_quota_control();
     update_preview_control();
 }
@@ -166,8 +222,9 @@ fn sync_effort_combo_only() {
 
 fn update_preview_with_ws(handles: &ControlHandles, ws_text: &str) {
     let preview = with_state_mut(|s| {
-        s.preview_has_error = s.has_preview_error(ws_text);
-        s.build_preview_text(ws_text)
+        let (text, tone) = s.build_preview_text_and_tone(ws_text);
+        s.preview_tone = tone;
+        text
     })
     .unwrap_or_default();
     set_window_text(handles.preview_edit, &preview);
@@ -183,19 +240,31 @@ fn update_preview_control() {
 }
 
 pub(super) fn start_background_refresh(hwnd: HWND) {
+    cancel_status_revert(hwnd);
     let started = with_state_mut(|s| {
         if s.is_refreshing {
             s.set_live_status_prefix("モデル一覧: 現在バックグラウンドで更新中です");
-            return (false, s.handles, s.status_text.clone());
+            return (
+                false,
+                s.handles,
+                s.status_text.clone(),
+                s.dangerously_skip_permissions,
+            );
         }
         s.is_refreshing = true;
         s.set_live_status_prefix("モデル一覧: 最新情報を取得中...");
-        (true, s.handles, s.status_text.clone())
+        (
+            true,
+            s.handles,
+            s.status_text.clone(),
+            s.dangerously_skip_permissions,
+        )
     });
 
-    if let Some((do_spawn, handles, status)) = started {
+    if let Some((do_spawn, handles, status, skip_perm)) = started {
         set_status_text(&handles, &status);
         invalidate_ctrl(handles.status_edit);
+        sync_launch_control_enabled_states(&handles, skip_perm, true);
         if do_spawn {
             spawn_refresh_cache_and_watch(hwnd);
         }
@@ -210,6 +279,7 @@ pub(super) fn on_catalog_updated(success: bool) {
     };
     let info = with_state_mut(|s| {
         s.is_refreshing = false;
+        let skip_perm = s.dangerously_skip_permissions;
         if !success {
             let prefix = match refresh_err.as_deref() {
                 Some(reason) if !reason.is_empty() => {
@@ -217,25 +287,34 @@ pub(super) fn on_catalog_updated(success: bool) {
                 }
                 _ => "モデル一覧: 更新に失敗したためキャッシュを使用中".to_string(),
             };
-            s.set_live_status_prefix_with_warn(&prefix, true);
+            s.set_live_status_with_tone(&prefix, StatusTone::Warning);
             return (
                 false,
+                s.handles,
+                skip_perm,
                 Some((s.hwnd_main, s.handles, s.status_text.clone(), prefix)),
             );
         }
         if is_any_catalog_combo_dropped(&s.handles) {
             s.pending_catalog_reload = true;
-            return (false, None);
+            return (false, s.handles, skip_perm, None);
         }
-        (true, None)
+        (true, s.handles, skip_perm, None)
     });
 
     match info {
-        Some((true, _)) => apply_reloaded_catalog(true),
-        Some((false, Some((hwnd_main, handles, status, prefix)))) => {
+        Some((true, handles, skip_perm, _)) => {
+            sync_launch_control_enabled_states(&handles, skip_perm, false);
+            apply_reloaded_catalog(true);
+        }
+        Some((false, handles, skip_perm, Some((hwnd_main, _, status, prefix)))) => {
+            sync_launch_control_enabled_states(&handles, skip_perm, false);
             set_status_text(&handles, &status);
             invalidate_ctrl(handles.status_edit);
             announce_uia(hwnd_main, &prefix);
+        }
+        Some((false, handles, skip_perm, None)) => {
+            sync_launch_control_enabled_states(&handles, skip_perm, false);
         }
         _ => {}
     }
@@ -304,11 +383,15 @@ pub(super) fn on_copy_data(hwnd: HWND, l_param: LPARAM) -> LRESULT {
         set_window_text(handles.ws_combo, &resolved);
         update_preview_with_ws(&handles, &resolved);
         if let Some((hwnd_main, status)) = with_state_mut(|s| {
-            s.set_live_status_prefix("外部引数からワークスペースを設定しました");
+            s.set_live_status_with_tone(
+                "外部引数からワークスペースを設定しました",
+                StatusTone::Success,
+            );
             (s.hwnd_main, s.status_text.clone())
         }) {
             set_status_text(&handles, &status);
             invalidate_ctrl(handles.status_edit);
+            schedule_status_revert(hwnd_main);
             announce_uia(hwnd_main, "外部引数からワークスペースを設定しました");
         }
     }
@@ -425,7 +508,12 @@ pub(super) fn on_command(hwnd: HWND, w_param: WPARAM) {
         (IDC_SKIP_PERM_CHK, BN_CLICKED) => {
             if let Some(handles) = get_handles_snapshot() {
                 let checked = is_checkbox_checked(handles.skip_perm_chk);
-                with_state_mut(|s| s.dangerously_skip_permissions = checked);
+                let is_refreshing = with_state_mut(|s| {
+                    s.dangerously_skip_permissions = checked;
+                    s.is_refreshing
+                })
+                .unwrap_or(false);
+                sync_launch_control_enabled_states(&handles, checked, is_refreshing);
                 invalidate_ctrl(handles.skip_perm_chk);
                 update_preview_control();
             }
@@ -436,12 +524,9 @@ pub(super) fn on_command(hwnd: HWND, w_param: WPARAM) {
         (IDC_OPEN_BTN, BN_CLICKED) => {
             on_open_terminal(hwnd);
         }
-        (IDC_CLOSE_BTN, BN_CLICKED) => {
-            save_current_config();
-            unsafe {
-                DestroyWindow(hwnd);
-            }
-        }
+        (IDC_CLOSE_BTN, BN_CLICKED) => unsafe {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        },
         (
             IDC_PLUGIN_REFRESH | IDC_PLUGIN_ENABLE | IDC_PLUGIN_DISABLE | IDC_PLUGIN_VALIDATE
             | IDC_PLUGIN_OPEN_DIR | IDC_PLUGIN_UNINSTALL | IDC_PLUGIN_INSTALL | IDC_PLUGIN_IMPORT,
@@ -500,11 +585,15 @@ fn on_copy_preview(hwnd: HWND) {
     match copy_text_to_clipboard(hwnd, &cmd) {
         Ok(()) => {
             if let Some(status) = with_state_mut(|s| {
-                s.set_live_status_prefix("コマンドをクリップボードにコピーしました");
+                s.set_live_status_with_tone(
+                    "コマンドをクリップボードにコピーしました",
+                    StatusTone::Success,
+                );
                 s.status_text.clone()
             }) {
                 set_status_text(&handles, &status);
                 invalidate_ctrl(handles.status_edit);
+                schedule_status_revert(hwnd);
                 announce_uia(hwnd, "コマンドをクリップボードにコピーしました");
             }
         }
@@ -555,6 +644,7 @@ fn on_open_terminal(hwnd: HWND) {
         return;
     }
 
+    save_window_placement_to_state(hwnd);
     let _ = with_state_mut(|s| s.save_config(&spec.workspace));
 
     match launch_terminal(&spec) {
@@ -571,7 +661,30 @@ fn on_open_terminal(hwnd: HWND) {
     }
 }
 
-pub(super) fn save_current_config() {
+pub(super) fn save_window_placement_to_state(hwnd: HWND) {
+    if hwnd == 0 {
+        return;
+    }
+    let mut wp = WINDOWPLACEMENT::default();
+    if unsafe { GetWindowPlacement(hwnd, &raw mut wp) } != 0 {
+        let rc = wp.rcNormalPosition;
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w > 100 && h > 100 {
+            let maximized = wp.showCmd == SW_SHOWMAXIMIZED as UINT;
+            with_state_mut(|s| {
+                s.config.win_x = Some(rc.left);
+                s.config.win_y = Some(rc.top);
+                s.config.win_w = Some(w);
+                s.config.win_h = Some(h);
+                s.config.win_maximized = maximized;
+            });
+        }
+    }
+}
+
+pub(super) fn save_current_config(hwnd: HWND) {
+    save_window_placement_to_state(hwnd);
     let handles = with_state(|s| s.handles);
     if let Some(h) = handles {
         let ws = get_window_text(h.ws_combo);
@@ -607,15 +720,16 @@ pub(super) fn on_drop_files(hwnd: HWND, h_drop: WPARAM) {
     let Some(resolved_dir) = resolve_workspace_path_input(&raw_path) else {
         if let Some(handles) = get_handles_snapshot()
             && let Some((hwnd_main, status)) = with_state_mut(|s| {
-                s.set_live_status_prefix_with_warn(
+                s.set_live_status_with_tone(
                     "ドロップされた項目を有効なフォルダとして認識できませんでした",
-                    true,
+                    StatusTone::Warning,
                 );
                 (s.hwnd_main, s.status_text.clone())
             })
         {
             set_status_text(&handles, &status);
             invalidate_ctrl(handles.status_edit);
+            schedule_status_revert(hwnd_main);
             announce_uia(
                 hwnd_main,
                 "ドロップされた項目を有効なフォルダとして認識できませんでした",
@@ -628,11 +742,15 @@ pub(super) fn on_drop_files(hwnd: HWND, h_drop: WPARAM) {
         set_window_text(handles.ws_combo, &resolved_dir);
         update_preview_with_ws(&handles, &resolved_dir);
         if let Some((hwnd_main, status)) = with_state_mut(|s| {
-            s.set_live_status_prefix("ドロップされたフォルダをワークスペースに設定しました");
+            s.set_live_status_with_tone(
+                "ドロップされたフォルダをワークスペースに設定しました",
+                StatusTone::Success,
+            );
             (s.hwnd_main, s.status_text.clone())
         }) {
             set_status_text(&handles, &status);
             invalidate_ctrl(handles.status_edit);
+            schedule_status_revert(hwnd_main);
             announce_uia(
                 hwnd_main,
                 "ドロップされたフォルダをワークスペースに設定しました",

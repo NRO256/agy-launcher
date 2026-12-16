@@ -9,26 +9,32 @@ use crate::process::{
 };
 
 use super::actions::{
-    on_catalog_updated, on_command, on_copy_data, on_drop_files, on_quota_updated,
-    save_current_config, start_background_refresh, start_quota_fetch, sync_all_controls_from_state,
+    cancel_status_revert, on_catalog_updated, on_command, on_copy_data, on_drop_files,
+    on_quota_updated, save_current_config, start_background_refresh, start_quota_fetch,
+    sync_all_controls_from_state,
 };
 use super::controls::{
     ControlHandles, IDC_MAIN_TAB, IDC_OPEN_BTN, IDC_PLUGIN_LISTVIEW, MIN_CLIENT_H, MIN_CLIENT_W,
-    apply_fonts, create_controls, layout_controls,
+    apply_fonts, apply_theme_to_controls, create_controls, layout_controls, set_status_text,
 };
 use super::ffi::*;
-use super::helpers::{get_window_dpi, scale_dpi};
+use super::helpers::{ask_confirm_default_no, get_window_dpi, scale_dpi};
 use super::main_window_style;
 use super::theme::{
-    AppIcons, CLR_DANGER_BG, CLR_DANGER_TEXT, CLR_WARN_BG, CLR_WARN_TEXT, QuotaTone, ThemeBrushes,
-    classify_quota_tone, create_mono_font, create_ui_font, is_high_contrast,
+    AppIcons, QuotaTone, StatusTone, ThemeBrushes, ThemePalette, apply_window_dwm_attributes,
+    classify_quota_tone, create_label_font, create_mono_font, create_ui_font, is_dark_mode,
+    is_high_contrast,
 };
+
+pub(crate) const IDT_STATUS_REVERT: usize = 1;
 
 #[derive(Default)]
 struct UiResources {
     h_ui_font: HFONT,
+    h_label_font: HFONT,
     h_mono_font: HFONT,
     icons: AppIcons,
+    dark_mode: bool,
     brushes: ThemeBrushes,
 }
 
@@ -46,6 +52,19 @@ pub(crate) fn set_ui_icons(icons: AppIcons) {
     });
 }
 
+pub(crate) fn get_theme_brushes_snapshot() -> Option<(bool, HBRUSH, HBRUSH, HBRUSH)> {
+    UI_RESOURCES.with(|cell| {
+        cell.try_borrow().ok().map(|r| {
+            (
+                r.dark_mode,
+                r.brushes.bg,
+                r.brushes.surface,
+                r.brushes.readonly_bg,
+            )
+        })
+    })
+}
+
 pub(crate) fn destroy_ui_resources() {
     UI_RESOURCES.with(|cell| {
         if let Ok(mut res) = cell.try_borrow_mut() {
@@ -53,6 +72,10 @@ pub(crate) fn destroy_ui_resources() {
                 if res.h_ui_font != 0 {
                     DeleteObject(res.h_ui_font);
                     res.h_ui_font = 0;
+                }
+                if res.h_label_font != 0 {
+                    DeleteObject(res.h_label_font);
+                    res.h_label_font = 0;
                 }
                 if res.h_mono_font != 0 {
                     DeleteObject(res.h_mono_font);
@@ -125,21 +148,24 @@ fn handle_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LR
             on_size(hwnd, w_param, l_param);
             0
         }
+        WM_ERASEBKGND => on_erase_bkgnd(hwnd, w_param),
         WM_COPYDATA => on_copy_data(hwnd, l_param),
         WM_CTLCOLORSTATIC => on_ctl_color_static(hwnd, w_param, l_param),
-        WM_NOTIFY => {
-            if l_param != 0 {
-                let nmhdr = unsafe { &*(l_param as *const NMHDR) };
-                if nmhdr.idFrom == IDC_MAIN_TAB && nmhdr.code == TCN_SELCHANGE {
-                    super::plugin_actions::on_main_tab_selchange(hwnd);
-                } else if nmhdr.idFrom == IDC_PLUGIN_LISTVIEW && nmhdr.code == LVN_ITEMCHANGED {
-                    super::plugin_actions::on_plugin_list_notify(hwnd, l_param);
-                }
-            }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => on_ctl_color_edit(hwnd, msg, w_param, l_param),
+        WM_CTLCOLORBTN => on_ctl_color_btn(hwnd, w_param, l_param),
+        WM_CONTEXTMENU => {
+            on_context_menu(hwnd, w_param, l_param);
             0
         }
+        WM_NOTIFY => on_notify(hwnd, l_param),
         WM_COMMAND => {
             on_command(hwnd, w_param);
+            0
+        }
+        WM_TIMER => {
+            if w_param == IDT_STATUS_REVERT {
+                on_status_revert_timer(hwnd);
+            }
             0
         }
         WM_APP_CATALOG_UPDATED => {
@@ -163,14 +189,7 @@ fn handle_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LR
             0
         }
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
-            unsafe {
-                RedrawWindow(
-                    hwnd,
-                    null(),
-                    0,
-                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-                );
-            }
+            refresh_theme(hwnd);
             0
         }
         WM_DROPFILES => {
@@ -178,13 +197,25 @@ fn handle_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LR
             0
         }
         WM_CLOSE => {
-            save_current_config();
+            let is_plugin_busy = with_state(|s| s.plugin_busy).unwrap_or(false);
+            if is_plugin_busy
+                && !ask_confirm_default_no(
+                    hwnd,
+                    "処理中の終了確認",
+                    "プラグインの処理を実行中です。\nこのまま終了してもよろしいですか？",
+                )
+            {
+                return 0;
+            }
+            cancel_status_revert(hwnd);
+            save_current_config(hwnd);
             unsafe {
                 DestroyWindow(hwnd);
             }
             0
         }
         WM_DESTROY => {
+            cancel_status_revert(hwnd);
             destroy_ui_resources();
             unsafe {
                 PostQuitMessage(0);
@@ -199,18 +230,29 @@ fn on_create(hwnd: HWND) {
     unsafe {
         DragAcceptFiles(hwnd, 1);
     }
+    let high_contrast = is_high_contrast();
+    let dark_mode = is_dark_mode(high_contrast);
+    let palette = ThemePalette::for_mode(dark_mode);
+    apply_window_dwm_attributes(hwnd, dark_mode);
+
     let h_inst = unsafe { GetModuleHandleW(null_mut()) };
     let handles = create_controls(hwnd, h_inst);
     let dpi = get_window_dpi(hwnd);
     let h_ui_font = create_ui_font(dpi);
+    let h_label_font = create_label_font(dpi);
     let h_mono_font = create_mono_font(dpi);
-    apply_fonts(&handles, h_ui_font, h_mono_font);
+    apply_fonts(&handles, h_ui_font, h_label_font, h_mono_font);
+    apply_theme_to_controls(&handles, high_contrast, dark_mode);
 
     UI_RESOURCES.with(|cell| {
         if let Ok(mut res) = cell.try_borrow_mut() {
             res.h_ui_font = h_ui_font;
+            res.h_label_font = h_label_font;
             res.h_mono_font = h_mono_font;
-            res.brushes = ThemeBrushes::new();
+            res.dark_mode = dark_mode;
+            res.brushes.destroy();
+            res.brushes = ThemeBrushes::new(&palette);
+            res.icons.apply_to_window(hwnd);
         }
     });
 
@@ -241,6 +283,61 @@ fn on_create(hwnd: HWND) {
         start_background_refresh(hwnd);
     }
     start_quota_fetch(hwnd, false);
+}
+
+fn refresh_theme(hwnd: HWND) {
+    let high_contrast = is_high_contrast();
+    let dark_mode = is_dark_mode(high_contrast);
+    let palette = ThemePalette::for_mode(dark_mode);
+    apply_window_dwm_attributes(hwnd, dark_mode);
+
+    UI_RESOURCES.with(|cell| {
+        if let Ok(mut res) = cell.try_borrow_mut() {
+            res.dark_mode = dark_mode;
+            res.brushes.destroy();
+            res.brushes = ThemeBrushes::new(&palette);
+        }
+    });
+
+    if let Some(handles) = get_handles_snapshot() {
+        apply_theme_to_controls(&handles, high_contrast, dark_mode);
+    }
+
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        RedrawWindow(
+            hwnd,
+            null(),
+            0,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+    }
+}
+
+fn on_erase_bkgnd(hwnd: HWND, w_param: WPARAM) -> LRESULT {
+    if is_high_contrast() {
+        return unsafe { DefWindowProcW(hwnd, WM_ERASEBKGND, w_param, 0) };
+    }
+    let bg_brush = UI_RESOURCES.with(|cell| cell.try_borrow().map(|r| r.brushes.bg).unwrap_or(0));
+    if bg_brush != 0 {
+        let hdc = w_param as HDC;
+        let mut rc = RECT::default();
+        if unsafe { GetClientRect(hwnd, &raw mut rc) } != 0 {
+            unsafe {
+                FillRect(hdc, &raw const rc, bg_brush);
+            }
+            return 1;
+        }
+    }
+    unsafe { DefWindowProcW(hwnd, WM_ERASEBKGND, w_param, 0) }
 }
 
 fn on_get_minmax_info(hwnd: HWND, l_param: LPARAM) {
@@ -276,6 +373,116 @@ fn on_size(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) {
     }
 }
 
+fn on_context_menu(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) {
+    let target = w_param as HWND;
+    if let Some(handles) = get_handles_snapshot()
+        && target != 0
+        && target == handles.plugin_listview
+    {
+        super::plugin_actions::on_plugin_list_context_menu(hwnd, l_param);
+    }
+}
+
+fn on_notify(hwnd: HWND, l_param: LPARAM) -> LRESULT {
+    if l_param == 0 {
+        return 0;
+    }
+    let nmhdr = unsafe { &*(l_param as *const NMHDR) };
+    if nmhdr.idFrom == IDC_MAIN_TAB && nmhdr.code == TCN_SELCHANGE {
+        super::plugin_actions::on_main_tab_selchange(hwnd);
+        return 0;
+    }
+    if nmhdr.idFrom == IDC_PLUGIN_LISTVIEW {
+        match nmhdr.code {
+            LVN_ITEMCHANGED => {
+                super::plugin_actions::on_plugin_list_notify(hwnd, l_param);
+                return 0;
+            }
+            NM_DBLCLK | NM_RETURN => {
+                super::plugin_actions::on_plugin_list_activate(hwnd);
+                return 0;
+            }
+            NM_CUSTOMDRAW => {
+                let high_contrast = is_high_contrast();
+                let dark_mode = UI_RESOURCES
+                    .with(|cell| cell.try_borrow().map(|r| r.dark_mode).unwrap_or(false));
+                return super::plugin_actions::on_plugin_list_custom_draw(
+                    l_param,
+                    dark_mode,
+                    high_contrast,
+                );
+            }
+            _ => {}
+        }
+    }
+    0
+}
+
+fn on_status_revert_timer(hwnd: HWND) {
+    cancel_status_revert(hwnd);
+    let updated = with_state_mut(|s| {
+        if s.plugin_busy || s.is_refreshing || s.status_tone == StatusTone::Error {
+            return None;
+        }
+        s.restore_persistent_status();
+        Some((s.handles, s.status_text.clone()))
+    })
+    .flatten();
+    if let Some((handles, status)) = updated {
+        set_status_text(&handles, &status);
+        invalidate_ctrl(handles.status_edit);
+    }
+}
+
+fn on_ctl_color_edit(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
+    if is_high_contrast() {
+        return unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) };
+    }
+    let (dark_mode, surface) = UI_RESOURCES.with(|cell| {
+        cell.try_borrow()
+            .map(|r| (r.dark_mode, r.brushes.surface))
+            .unwrap_or((false, 0))
+    });
+    if surface != 0 {
+        let palette = ThemePalette::for_mode(dark_mode);
+        let hdc = w_param as HDC;
+        unsafe {
+            SetTextColor(hdc, palette.text_color);
+            SetBkColor(hdc, palette.surface_color);
+        }
+        return surface;
+    }
+    unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+}
+
+fn on_ctl_color_btn(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
+    if is_high_contrast() {
+        return unsafe { DefWindowProcW(hwnd, WM_CTLCOLORBTN, w_param, l_param) };
+    }
+    let ctrl = l_param as HWND;
+    let (dark_mode, bg, tab_bg) = UI_RESOURCES.with(|cell| {
+        cell.try_borrow()
+            .map(|r| (r.dark_mode, r.brushes.bg, r.brushes.tab_bg))
+            .unwrap_or((false, 0, 0))
+    });
+    let palette = ThemePalette::for_mode(dark_mode);
+    let in_tab = get_handles_snapshot().is_some_and(|h| h.is_tab_page_static_or_check(ctrl));
+    let (brush, bk_color) = if in_tab && tab_bg != 0 {
+        (tab_bg, palette.tab_bg_color)
+    } else {
+        (bg, palette.bg_color)
+    };
+    if brush != 0 {
+        let hdc = w_param as HDC;
+        unsafe {
+            SetTextColor(hdc, palette.text_color);
+            SetBkColor(hdc, bk_color);
+        }
+        return brush;
+    }
+    unsafe { DefWindowProcW(hwnd, WM_CTLCOLORBTN, w_param, l_param) }
+}
+
 fn on_ctl_color_static(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
     if is_high_contrast() {
         return unsafe { DefWindowProcW(hwnd, WM_CTLCOLORSTATIC, w_param, l_param) };
@@ -283,11 +490,23 @@ fn on_ctl_color_static(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) -> LRESULT 
     let ctrl = l_param as HWND;
     let hdc = w_param as HDC;
 
-    let (warn_bg, danger_bg) = UI_RESOURCES.with(|cell| {
-        cell.try_borrow()
-            .map(|r| (r.brushes.warn_bg, r.brushes.danger_bg))
-            .unwrap_or((0, 0))
-    });
+    let (dark_mode, bg, tab_bg, readonly_bg, warn_bg, danger_bg, ok_bg) =
+        UI_RESOURCES.with(|cell| {
+            cell.try_borrow()
+                .map(|r| {
+                    (
+                        r.dark_mode,
+                        r.brushes.bg,
+                        r.brushes.tab_bg,
+                        r.brushes.readonly_bg,
+                        r.brushes.warn_bg,
+                        r.brushes.danger_bg,
+                        r.brushes.ok_bg,
+                    )
+                })
+                .unwrap_or((false, 0, 0, 0, 0, 0, 0))
+        });
+    let palette = ThemePalette::for_mode(dark_mode);
 
     let info = with_state(|s| {
         let quota_tone = classify_quota_tone(
@@ -297,13 +516,13 @@ fn on_ctl_color_static(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) -> LRESULT 
         (
             s.handles,
             quota_tone,
-            s.preview_has_error,
-            s.status_is_warn,
+            s.preview_tone,
+            s.status_tone,
             s.dangerously_skip_permissions,
         )
     });
 
-    let Some((handles, quota_tone, preview_err, status_warn, skip_perm)) = info else {
+    let Some((handles, quota_tone, preview_tone, status_tone, skip_perm)) = info else {
         return unsafe { DefWindowProcW(hwnd, WM_CTLCOLORSTATIC, w_param, l_param) };
     };
 
@@ -311,38 +530,93 @@ fn on_ctl_color_static(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) -> LRESULT 
         match quota_tone {
             QuotaTone::Danger if danger_bg != 0 => {
                 unsafe {
-                    SetTextColor(hdc, CLR_DANGER_TEXT);
-                    SetBkColor(hdc, CLR_DANGER_BG);
+                    SetTextColor(hdc, palette.danger_text);
+                    SetBkColor(hdc, palette.danger_bg);
                 }
                 return danger_bg;
             }
             QuotaTone::Warning if warn_bg != 0 => {
                 unsafe {
-                    SetTextColor(hdc, CLR_WARN_TEXT);
-                    SetBkColor(hdc, CLR_WARN_BG);
+                    SetTextColor(hdc, palette.warn_text);
+                    SetBkColor(hdc, palette.warn_bg);
                 }
                 return warn_bg;
             }
             _ => {}
         }
-    } else if ctrl == handles.preview_edit && preview_err && danger_bg != 0 {
-        unsafe {
-            SetTextColor(hdc, CLR_DANGER_TEXT);
-            SetBkColor(hdc, CLR_DANGER_BG);
+    } else if ctrl == handles.preview_edit {
+        match preview_tone {
+            QuotaTone::Danger if danger_bg != 0 => {
+                unsafe {
+                    SetTextColor(hdc, palette.danger_text);
+                    SetBkColor(hdc, palette.danger_bg);
+                }
+                return danger_bg;
+            }
+            QuotaTone::Warning if warn_bg != 0 => {
+                unsafe {
+                    SetTextColor(hdc, palette.warn_text);
+                    SetBkColor(hdc, palette.warn_bg);
+                }
+                return warn_bg;
+            }
+            _ => {}
         }
-        return danger_bg;
-    } else if ctrl == handles.status_edit && status_warn && warn_bg != 0 {
-        unsafe {
-            SetTextColor(hdc, CLR_WARN_TEXT);
-            SetBkColor(hdc, CLR_WARN_BG);
+    } else if ctrl == handles.status_edit {
+        match status_tone {
+            StatusTone::Error if danger_bg != 0 => {
+                unsafe {
+                    SetTextColor(hdc, palette.danger_text);
+                    SetBkColor(hdc, palette.danger_bg);
+                }
+                return danger_bg;
+            }
+            StatusTone::Warning if warn_bg != 0 => {
+                unsafe {
+                    SetTextColor(hdc, palette.warn_text);
+                    SetBkColor(hdc, palette.warn_bg);
+                }
+                return warn_bg;
+            }
+            StatusTone::Success if ok_bg != 0 => {
+                unsafe {
+                    SetTextColor(hdc, palette.ok_text);
+                    SetBkColor(hdc, palette.ok_bg);
+                }
+                return ok_bg;
+            }
+            _ => {}
         }
-        return warn_bg;
-    } else if ctrl == handles.skip_perm_chk && skip_perm {
+    } else if ctrl == handles.skip_perm_chk && skip_perm && tab_bg != 0 {
         unsafe {
-            SetTextColor(hdc, CLR_DANGER_TEXT);
-            SetBkMode(hdc, TRANSPARENT);
-            return GetSysColorBrush(COLOR_BTNFACE);
+            SetTextColor(hdc, palette.danger_text);
+            SetBkColor(hdc, palette.tab_bg_color);
         }
+        return tab_bg;
+    }
+
+    if handles.is_readonly_edit(ctrl) && readonly_bg != 0 {
+        unsafe {
+            SetTextColor(hdc, palette.text_color);
+            SetBkColor(hdc, palette.readonly_bg_color);
+        }
+        return readonly_bg;
+    }
+
+    if handles.is_tab_page_static_or_check(ctrl) && tab_bg != 0 {
+        unsafe {
+            SetTextColor(hdc, palette.text_color);
+            SetBkColor(hdc, palette.tab_bg_color);
+        }
+        return tab_bg;
+    }
+
+    if bg != 0 {
+        unsafe {
+            SetTextColor(hdc, palette.text_color);
+            SetBkColor(hdc, palette.bg_color);
+        }
+        return bg;
     }
 
     unsafe { DefWindowProcW(hwnd, WM_CTLCOLORSTATIC, w_param, l_param) }
@@ -383,12 +657,18 @@ fn on_dpi_changed(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) {
     };
 
     let new_ui_font = create_ui_font(new_dpi);
+    let new_label_font = create_label_font(new_dpi);
     let new_mono_font = create_mono_font(new_dpi);
-    let (active_ui_font, active_mono_font, old_ui_font, old_mono_font) =
+    let (active_ui, active_label, active_mono, old_ui, old_label, old_mono) =
         UI_RESOURCES.with(|cell| {
             if let Ok(mut res) = cell.try_borrow_mut() {
                 let old_ui = if new_ui_font != 0 {
                     std::mem::replace(&mut res.h_ui_font, new_ui_font)
+                } else {
+                    0
+                };
+                let old_label = if new_label_font != 0 {
+                    std::mem::replace(&mut res.h_label_font, new_label_font)
                 } else {
                     0
                 };
@@ -397,32 +677,45 @@ fn on_dpi_changed(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) {
                 } else {
                     0
                 };
-                (res.h_ui_font, res.h_mono_font, old_ui, old_mono)
+                (
+                    res.h_ui_font,
+                    res.h_label_font,
+                    res.h_mono_font,
+                    old_ui,
+                    old_label,
+                    old_mono,
+                )
             } else {
                 unsafe {
                     if new_ui_font != 0 {
                         DeleteObject(new_ui_font);
                     }
+                    if new_label_font != 0 {
+                        DeleteObject(new_label_font);
+                    }
                     if new_mono_font != 0 {
                         DeleteObject(new_mono_font);
                     }
                 }
-                (0, 0, 0, 0)
+                (0, 0, 0, 0, 0, 0)
             }
         });
 
     if let Some(handles) = get_handles_snapshot() {
-        apply_fonts(&handles, active_ui_font, active_mono_font);
+        apply_fonts(&handles, active_ui, active_label, active_mono);
         layout_controls(&handles, client_w, client_h, new_dpi);
     }
 
     // 全コントロールへ新フォントを適用した後に旧フォントを破棄する
     unsafe {
-        if old_ui_font != 0 {
-            DeleteObject(old_ui_font);
+        if old_ui != 0 {
+            DeleteObject(old_ui);
         }
-        if old_mono_font != 0 {
-            DeleteObject(old_mono_font);
+        if old_label != 0 {
+            DeleteObject(old_label);
+        }
+        if old_mono != 0 {
+            DeleteObject(old_mono);
         }
     }
 }

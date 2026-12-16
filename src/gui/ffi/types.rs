@@ -268,6 +268,56 @@ pub(crate) struct NMLISTVIEW {
 }
 
 #[repr(C)]
+pub(crate) struct NMCUSTOMDRAW {
+    pub hdr: NMHDR,
+    pub dwDrawStage: DWORD,
+    pub hdc: HDC,
+    pub rc: RECT,
+    pub dwItemSpec: usize,
+    pub uItemState: UINT,
+    pub lItemlParam: LPARAM,
+}
+
+#[repr(C)]
+pub(crate) struct NMLVCUSTOMDRAW {
+    pub nmcd: NMCUSTOMDRAW,
+    pub clrText: DWORD,
+    pub clrTextBk: DWORD,
+    pub iSubItem: i32,
+    pub dwItemType: DWORD,
+    pub clrFace: DWORD,
+    pub iIconEffect: i32,
+    pub iIconPhase: i32,
+    pub iPartId: i32,
+    pub iStateId: i32,
+    pub rcText: RECT,
+    pub uAlign: UINT,
+}
+
+#[repr(C)]
+pub(crate) struct WINDOWPLACEMENT {
+    pub length: UINT,
+    pub flags: UINT,
+    pub showCmd: UINT,
+    pub ptMinPosition: POINT,
+    pub ptMaxPosition: POINT,
+    pub rcNormalPosition: RECT,
+}
+
+impl Default for WINDOWPLACEMENT {
+    fn default() -> Self {
+        Self {
+            length: std::mem::size_of::<Self>() as UINT,
+            flags: 0,
+            showCmd: 0,
+            ptMinPosition: POINT::default(),
+            ptMaxPosition: POINT::default(),
+            rcNormalPosition: RECT::default(),
+        }
+    }
+}
+
+#[repr(C)]
 pub(crate) struct COMBOBOXINFO {
     pub cbSize: DWORD,
     pub rcItem: RECT,

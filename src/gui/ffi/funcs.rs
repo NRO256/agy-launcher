@@ -36,6 +36,33 @@ unsafe extern "system" {
         lpNewItem: *const u16,
     ) -> BOOL;
     pub(crate) fn DestroyMenu(hMenu: HMENU) -> BOOL;
+    pub(crate) fn TrackPopupMenu(
+        hMenu: HMENU,
+        uFlags: UINT,
+        x: i32,
+        y: i32,
+        nReserved: i32,
+        hWnd: HWND,
+        prcRect: *const RECT,
+    ) -> i32;
+    pub(crate) fn ClientToScreen(hWnd: HWND, lpPoint: *mut POINT) -> BOOL;
+    pub(crate) fn SetTimer(
+        hWnd: HWND,
+        nIDEvent: usize,
+        uElapse: UINT,
+        lpTimerFunc: *const std::ffi::c_void,
+    ) -> usize;
+    pub(crate) fn KillTimer(hWnd: HWND, uIDEvent: usize) -> BOOL;
+    pub(crate) fn FillRect(hDC: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
+    pub(crate) fn DrawTextW(
+        hdc: HDC,
+        lpchText: *const u16,
+        cchText: i32,
+        lprc: *mut RECT,
+        format: UINT,
+    ) -> i32;
+    pub(crate) fn GetWindowPlacement(hWnd: HWND, lpwndpl: *mut WINDOWPLACEMENT) -> BOOL;
+    pub(crate) fn MonitorFromRect(lprc: *const RECT, dwFlags: DWORD) -> HMONITOR;
     pub(crate) fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> HWND;
     pub(crate) fn SetForegroundWindow(hwnd: HWND) -> BOOL;
     pub(crate) fn IsIconic(hwnd: HWND) -> BOOL;
@@ -99,6 +126,15 @@ unsafe extern "system" {
     ) -> i32;
     pub(crate) fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
     pub(crate) fn LoadIconW(hInstance: HINSTANCE, lpIconName: *const u16) -> HICON;
+    pub(crate) fn LoadImageW(
+        hInst: HINSTANCE,
+        name: *const u16,
+        imgType: UINT,
+        cx: i32,
+        cy: i32,
+        fuLoad: UINT,
+    ) -> HANDLE;
+    pub(crate) fn GetSystemMetrics(nIndex: i32) -> i32;
     pub(crate) fn DestroyIcon(hIcon: HICON) -> BOOL;
     pub(crate) fn GetSysColorBrush(nIndex: i32) -> HBRUSH;
     pub(crate) fn GetDC(hWnd: HWND) -> HDC;
@@ -151,7 +187,6 @@ unsafe extern "system" {
         hModule: HINSTANCE,
         lpProcName: *const u8,
     ) -> Option<unsafe extern "system" fn() -> isize>;
-    pub(crate) fn GetSystemDirectoryW(lpBuffer: *mut u16, uSize: UINT) -> UINT;
     pub(crate) fn CloseHandle(hObject: HANDLE) -> BOOL;
     pub(crate) fn GetLastError() -> DWORD;
     pub(crate) fn GlobalAlloc(uFlags: UINT, dwBytes: usize) -> HANDLE;
@@ -249,13 +284,6 @@ unsafe extern "system" {
     pub(crate) fn DragAcceptFiles(hWnd: HWND, fAccept: BOOL);
     pub(crate) fn DragQueryFileW(hDrop: usize, iFile: UINT, lpszFile: *mut u16, cch: UINT) -> UINT;
     pub(crate) fn DragFinish(hDrop: usize);
-    pub(crate) fn ExtractIconExW(
-        lpszFile: *const u16,
-        nIconIndex: i32,
-        phiconLarge: *mut HICON,
-        phiconSmall: *mut HICON,
-        nIcons: UINT,
-    ) -> UINT;
     pub(crate) fn SHCreateItemFromParsingName(
         pszPath: *const u16,
         pbc: *mut std::ffi::c_void,
@@ -270,4 +298,36 @@ unsafe extern "system" {
         lpDirectory: *const u16,
         nShowCmd: i32,
     ) -> HINSTANCE;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    pub(crate) fn RegGetValueW(
+        hkey: isize,
+        lpSubKey: *const u16,
+        lpValue: *const u16,
+        dwFlags: DWORD,
+        pdwType: *mut DWORD,
+        pvData: *mut std::ffi::c_void,
+        pcbData: *mut DWORD,
+    ) -> i32;
+}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    pub(crate) fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        dwAttribute: DWORD,
+        pvAttribute: *const std::ffi::c_void,
+        cbAttribute: DWORD,
+    ) -> i32;
+}
+
+#[link(name = "uxtheme")]
+unsafe extern "system" {
+    pub(crate) fn SetWindowTheme(
+        hwnd: HWND,
+        pszSubAppName: *const u16,
+        pszSubIdList: *const u16,
+    ) -> i32;
 }

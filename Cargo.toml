@@ -1,6 +1,6 @@
 [package]
 name = "agy-launcher"
-version = "0.6.1"
+version = "0.7.0"
 authors = ["NRO / Antigravity"]
 edition = "2024"
 description = "Antigravity CLI (agy) GUI Launcher for Windows 11"

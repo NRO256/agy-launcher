@@ -1,4 +1,4 @@
-# agy-launcher v0.6.1 - README
+# agy-launcher v0.7.0 - README
 
 - Antigravity CLI (agy) Windows 11 GUI Launcher
 

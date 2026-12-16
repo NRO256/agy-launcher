@@ -10,6 +10,7 @@ use crate::process::{
     take_latest_plugin_op_result, truncate_first_line,
 };
 
+use super::actions::{cancel_status_revert, schedule_status_revert};
 use super::controls::{
     ControlHandles, IDC_PLUGIN_DISABLE, IDC_PLUGIN_ENABLE, IDC_PLUGIN_IMPORT, IDC_PLUGIN_INSTALL,
     IDC_PLUGIN_OPEN_DIR, IDC_PLUGIN_REFRESH, IDC_PLUGIN_UNINSTALL, IDC_PLUGIN_VALIDATE,
@@ -20,6 +21,7 @@ use super::helpers::{ask_confirm_default_no, set_window_text, show_error_dialog,
 use super::plugin_dialogs::{
     show_import_plugin_dialog, show_install_plugin_dialog, show_validate_result_dialog,
 };
+use super::theme::{StatusTone, ThemePalette};
 use super::uia_notify::announce_uia;
 use super::wndproc::{get_handles_snapshot, invalidate_ctrl, with_state, with_state_mut};
 
@@ -50,6 +52,9 @@ pub(super) fn switch_active_tab(hwnd: HWND, next_tab: ActiveTab, move_focus: boo
     let prep = with_state_mut(|s| {
         let changed = s.active_tab != next_tab;
         s.active_tab = next_tab;
+        if changed && !s.plugin_busy && !s.is_refreshing {
+            s.restore_persistent_status();
+        }
         let need_lazy_load = next_tab == ActiveTab::Plugins && !s.plugin_loaded_once;
         let has_sel = s.selected_plugin().is_some();
         let enabled = s.selected_plugin().map(|p| p.enabled);
@@ -61,14 +66,21 @@ pub(super) fn switch_active_tab(hwnd: HWND, next_tab: ActiveTab, move_focus: boo
             has_sel,
             enabled,
             s.plugin_detail_text.clone(),
+            s.status_text.clone(),
         )
     });
 
-    let Some((handles, changed, need_lazy_load, busy, has_sel, enabled, detail_text)) = prep else {
+    let Some((handles, changed, need_lazy_load, busy, has_sel, enabled, detail_text, status_text)) =
+        prep
+    else {
         return;
     };
 
     show_tab_controls(&handles, next_tab);
+    if changed {
+        set_window_text(handles.status_edit, &status_text);
+        invalidate_ctrl(handles.status_edit);
+    }
     if next_tab == ActiveTab::Plugins {
         set_window_text(handles.plugin_detail_edit, &detail_text);
         sync_plugin_buttons_and_focus(&handles, busy, has_sel, enabled);
@@ -307,7 +319,12 @@ pub(super) fn on_plugin_list_updated(hwnd: HWND) {
         } else {
             format!("プラグイン一覧: {count}件")
         };
-        s.set_live_status_prefix_with_warn(&status_prefix, is_err);
+        let tone = if is_err {
+            StatusTone::Error
+        } else {
+            StatusTone::Normal
+        };
+        s.set_live_status_with_tone(&status_prefix, tone);
 
         let rows = build_list_rows(s.plugins());
         let sel_idx = s.selected_plugin_index();
@@ -400,6 +417,178 @@ pub(super) fn on_plugin_list_notify(_hwnd: HWND, l_param: LPARAM) {
     if let Some((h, busy, detail_text, has_sel, enabled)) = prep {
         set_window_text(h.plugin_detail_edit, &detail_text);
         sync_plugin_buttons_and_focus(&h, busy, has_sel, enabled);
+    }
+}
+
+pub(super) fn on_plugin_list_activate(hwnd: HWND) {
+    let can_validate =
+        with_state(|s| !s.plugin_busy && s.selected_plugin().is_some()).unwrap_or(false);
+    if can_validate {
+        on_plugin_validate(hwnd);
+    }
+}
+
+pub(super) fn on_plugin_list_context_menu(hwnd: HWND, l_param: LPARAM) {
+    let Some((handles, busy, has_sel, enabled)) = with_state(|s| {
+        (
+            s.handles,
+            s.plugin_busy,
+            s.selected_plugin().is_some(),
+            s.selected_plugin().map(|p| p.enabled),
+        )
+    }) else {
+        return;
+    };
+    if handles.plugin_listview == 0 || busy {
+        return;
+    }
+
+    let raw_x = (l_param & 0xFFFF) as i16 as i32;
+    let raw_y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+    let (screen_x, screen_y) = if raw_x == -1 && raw_y == -1 {
+        let mut pt = POINT { x: 16, y: 24 };
+        let sel = unsafe {
+            SendMessageW(
+                handles.plugin_listview,
+                LVM_GETNEXTITEM,
+                usize::MAX,
+                LVNI_SELECTED as LPARAM,
+            )
+        };
+        if sel >= 0 {
+            let mut rc = RECT {
+                left: LVIR_BOUNDS,
+                ..Default::default()
+            };
+            if unsafe {
+                SendMessageW(
+                    handles.plugin_listview,
+                    LVM_GETITEMRECT,
+                    sel as WPARAM,
+                    (&raw mut rc) as LPARAM,
+                )
+            } != 0
+            {
+                pt.x = rc.left + 24;
+                pt.y = rc.bottom;
+            }
+        }
+        unsafe {
+            ClientToScreen(handles.plugin_listview, &raw mut pt);
+        }
+        (pt.x, pt.y)
+    } else {
+        (raw_x, raw_y)
+    };
+
+    let h_menu = unsafe { CreatePopupMenu() };
+    if h_menu == 0 {
+        return;
+    }
+
+    let is_enabled = enabled == Some(true);
+    let is_disabled = enabled == Some(false);
+    let flag = |allow: bool| {
+        if allow {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        }
+    };
+
+    let items: [Option<(usize, &str, bool)>; 6] = [
+        Some((IDC_PLUGIN_ENABLE, "有効化(&E)", has_sel && is_disabled)),
+        Some((IDC_PLUGIN_DISABLE, "無効化(&D)", has_sel && is_enabled)),
+        Some((IDC_PLUGIN_VALIDATE, "検証(&V)", has_sel)),
+        Some((IDC_PLUGIN_OPEN_DIR, "フォルダを開く(&F)", has_sel)),
+        None,
+        Some((IDC_PLUGIN_UNINSTALL, "アンインストール(&U)...", has_sel)),
+    ];
+
+    unsafe {
+        for entry in items {
+            match entry {
+                Some((id, label, allow)) => {
+                    let w = to_wide(label);
+                    AppendMenuW(h_menu, flag(allow), id, w.as_ptr());
+                }
+                None => {
+                    AppendMenuW(h_menu, MF_SEPARATOR, 0, null());
+                }
+            }
+        }
+        let chosen = TrackPopupMenu(
+            h_menu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
+            screen_x,
+            screen_y,
+            0,
+            hwnd,
+            null(),
+        );
+        DestroyMenu(h_menu);
+        if chosen > 0 {
+            on_plugin_command(hwnd, chosen as usize);
+        }
+    }
+}
+
+pub(super) fn on_plugin_list_custom_draw(
+    l_param: LPARAM,
+    dark_mode: bool,
+    high_contrast: bool,
+) -> LRESULT {
+    if l_param == 0 {
+        return CDRF_DODEFAULT;
+    }
+    let cd = unsafe { &mut *(l_param as *mut NMLVCUSTOMDRAW) };
+    match cd.nmcd.dwDrawStage {
+        CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT,
+        CDDS_ITEMPREPAINT => {
+            if high_contrast {
+                return CDRF_DODEFAULT;
+            }
+            let idx = cd.nmcd.dwItemSpec;
+            let is_disabled =
+                with_state(|s| s.plugins().get(idx).is_some_and(|p| !p.enabled)).unwrap_or(false);
+            if is_disabled {
+                let palette = ThemePalette::for_mode(dark_mode);
+                cd.clrText = palette.muted_text_color;
+                CDRF_NEWFONT
+            } else {
+                CDRF_DODEFAULT
+            }
+        }
+        CDDS_POSTPAINT => {
+            let banner = with_state(|s| s.plugin_empty_banner_text()).flatten();
+            if let Some(msg) = banner {
+                let mut rc = RECT::default();
+                if unsafe { GetClientRect(cd.nmcd.hdr.hwndFrom, &raw mut rc) } != 0 {
+                    rc.top += 34;
+                    rc.left += 16;
+                    rc.right -= 16;
+                    if rc.bottom > rc.top && rc.right > rc.left {
+                        let palette = ThemePalette::for_mode(dark_mode);
+                        let wide = to_wide(msg);
+                        unsafe {
+                            SetBkMode(cd.nmcd.hdc, TRANSPARENT);
+                            if !high_contrast {
+                                SetTextColor(cd.nmcd.hdc, palette.muted_text_color);
+                            }
+                            DrawTextW(
+                                cd.nmcd.hdc,
+                                wide.as_ptr(),
+                                -1,
+                                &raw mut rc,
+                                DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX,
+                            );
+                        }
+                    }
+                }
+            }
+            CDRF_DODEFAULT
+        }
+        _ => CDRF_DODEFAULT,
     }
 }
 
@@ -607,11 +796,17 @@ pub(super) fn on_plugin_op_done(hwnd: HWND) {
     };
 
     let should_refresh = res.success && res.op.requires_list_refresh();
-    let op_warn = !res.success
-        || res
-            .validate_report
-            .as_ref()
-            .is_some_and(|r| r.error_count() > 0);
+    let has_validate_err = res
+        .validate_report
+        .as_ref()
+        .is_some_and(|r| r.error_count() > 0);
+    let op_tone = if !res.success {
+        StatusTone::Error
+    } else if has_validate_err {
+        StatusTone::Warning
+    } else {
+        StatusTone::Success
+    };
     let op_summary = res.summary.clone();
 
     let prep = with_state_mut(|s| {
@@ -620,7 +815,7 @@ pub(super) fn on_plugin_op_done(hwnd: HWND) {
             s.last_validate_report = Some(report);
             s.refresh_plugin_detail_text();
         }
-        s.set_live_status_prefix_with_warn(&res.summary, op_warn);
+        s.set_live_status_with_tone(&res.summary, op_tone);
         let immediate_dialog = if s.modal_open {
             if let Some(dlg) = pending_dialog {
                 s.pending_plugin_dialog = Some(dlg);
@@ -650,6 +845,12 @@ pub(super) fn on_plugin_op_done(hwnd: HWND) {
     set_window_text(handles.plugin_detail_edit, &detail_text);
     sync_plugin_buttons_and_focus(&handles, false, has_sel, enabled);
     announce_uia(hwnd, &op_summary);
+
+    if op_tone == StatusTone::Success && !should_refresh {
+        schedule_status_revert(hwnd);
+    } else {
+        cancel_status_revert(hwnd);
+    }
 
     if let Some(dlg) = immediate_dialog {
         present_plugin_dialog(hwnd, dlg);
@@ -702,14 +903,15 @@ pub(super) fn on_drop_files_plugin_tab(hwnd: HWND, raw_path: &str) {
         }
         on_plugin_install(hwnd, Some(&plugin_dir));
     } else if let Some((handles, status_text)) = with_state_mut(|s| {
-        s.set_live_status_prefix_with_warn(
+        s.set_live_status_with_tone(
             "ドロップされた項目に plugin.json が見つかりませんでした",
-            true,
+            StatusTone::Warning,
         );
         (s.handles, s.status_text.clone())
     }) {
         set_window_text(handles.status_edit, &status_text);
         invalidate_ctrl(handles.status_edit);
+        schedule_status_revert(hwnd);
         announce_uia(
             hwnd,
             "ドロップされた項目に plugin.json が見つかりませんでした",

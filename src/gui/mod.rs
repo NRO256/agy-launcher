@@ -87,6 +87,46 @@ pub(super) fn is_key_down(vk: i32) -> bool {
     unsafe { (GetKeyState(vk) as u16 & 0x8000) != 0 }
 }
 
+fn resolve_initial_window_rect(
+    saved: (Option<i32>, Option<i32>, Option<i32>, Option<i32>),
+    default_w: i32,
+    default_h: i32,
+    min_w: i32,
+    min_h: i32,
+) -> (i32, i32, i32, i32) {
+    if let (Some(sx), Some(sy), Some(sw), Some(sh)) = saved {
+        let w = sw.max(min_w);
+        let h = sh.max(min_h);
+        let rc = RECT {
+            left: sx,
+            top: sy,
+            right: sx + w,
+            bottom: sy + h,
+        };
+        let h_mon = unsafe { MonitorFromRect(&raw const rc, MONITOR_DEFAULTTONEAREST) };
+        if h_mon != 0 {
+            let mut mi = MONITORINFO::default();
+            if unsafe { GetMonitorInfoW(h_mon, &raw mut mi) } != 0 {
+                let work = mi.rcWork;
+                let work_w = (work.right - work.left).max(min_w);
+                let work_h = (work.bottom - work.top).max(min_h);
+                let clamped_w = w.min(work_w);
+                let clamped_h = h.min(work_h);
+                let max_x = (work.right - clamped_w).max(work.left);
+                let max_y = (work.bottom - clamped_h).max(work.top);
+                return (
+                    sx.clamp(work.left, max_x),
+                    sy.clamp(work.top, max_y),
+                    clamped_w,
+                    clamped_h,
+                );
+            }
+        }
+    }
+    let (x, y) = calc_centered_window_pos(default_w, default_h);
+    (x, y, default_w, default_h)
+}
+
 fn calc_centered_window_pos(win_w: i32, win_h: i32) -> (i32, i32) {
     let mut pt = POINT::default();
     unsafe {
@@ -170,6 +210,8 @@ pub fn run_gui() -> Result<(), String> {
     if let Some(ws) = initial_ws {
         config.push_workspace(&ws);
     }
+    let saved_win_rect = (config.win_x, config.win_y, config.win_w, config.win_h);
+    let start_maximized = config.win_maximized;
     let catalog = load_catalog_from_cache(&data_paths.cache_path);
 
     APP_STATE.with(|cell| {
@@ -223,9 +265,27 @@ pub fn run_gui() -> Result<(), String> {
             sys_dpi,
         );
     }
-    let win_w = win_rect.right - win_rect.left;
-    let win_h = win_rect.bottom - win_rect.top;
-    let (win_x, win_y) = calc_centered_window_pos(win_w, win_h);
+    let win_w_def = win_rect.right - win_rect.left;
+    let win_h_def = win_rect.bottom - win_rect.top;
+    let mut min_rect = RECT {
+        left: 0,
+        top: 0,
+        right: scale_dpi(controls::MIN_CLIENT_W, sys_dpi),
+        bottom: scale_dpi(controls::MIN_CLIENT_H, sys_dpi),
+    };
+    unsafe {
+        AdjustWindowRectExForDpi(
+            &raw mut min_rect,
+            style,
+            if h_menu != 0 { 1 } else { 0 },
+            0,
+            sys_dpi,
+        );
+    }
+    let min_w = min_rect.right - min_rect.left;
+    let min_h = min_rect.bottom - min_rect.top;
+    let (win_x, win_y, win_w, win_h) =
+        resolve_initial_window_rect(saved_win_rect, win_w_def, win_h_def, min_w, min_h);
 
     let hwnd_main = unsafe {
         CreateWindowExW(
@@ -258,7 +318,14 @@ pub fn run_gui() -> Result<(), String> {
     }
 
     unsafe {
-        ShowWindow(hwnd_main, SW_SHOW);
+        ShowWindow(
+            hwnd_main,
+            if start_maximized {
+                SW_SHOWMAXIMIZED
+            } else {
+                SW_SHOW
+            },
+        );
         UpdateWindow(hwnd_main);
     }
 
@@ -325,7 +392,8 @@ pub fn run_gui() -> Result<(), String> {
             && let Some(handles) = get_handles_snapshot()
         {
             let focus = unsafe { GetFocus() };
-            if focus != 0 && focus == handles.plugin_detail_edit {
+            if focus != 0 && (focus == handles.plugin_detail_edit || focus == handles.preview_edit)
+            {
                 move_focus_next_tab_item(hwnd_main, focus, is_key_down(VK_SHIFT));
                 continue;
             }
@@ -334,7 +402,7 @@ pub fn run_gui() -> Result<(), String> {
         if msg.message == WM_CHAR
             && msg.wParam == 0x09
             && let Some(handles) = get_handles_snapshot()
-            && msg.hwnd == handles.plugin_detail_edit
+            && (msg.hwnd == handles.plugin_detail_edit || msg.hwnd == handles.preview_edit)
         {
             continue;
         }

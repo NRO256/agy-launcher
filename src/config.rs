@@ -24,6 +24,11 @@ pub struct AppConfig {
     pub last_mode: String,
     pub continue_session: bool,
     pub sandbox: bool,
+    pub win_x: Option<i32>,
+    pub win_y: Option<i32>,
+    pub win_w: Option<i32>,
+    pub win_h: Option<i32>,
+    pub win_maximized: bool,
 }
 
 impl AppConfig {
@@ -164,6 +169,15 @@ pub fn serialize_ini(cfg: &AppConfig) -> String {
     let _ = writeln!(out, "last_mode={}", escape_ini_value(&cfg.last_mode));
     let _ = writeln!(out, "continue_session={}", cfg.continue_session);
     let _ = writeln!(out, "sandbox={}", cfg.sandbox);
+    if let (Some(x), Some(y), Some(w), Some(h)) = (cfg.win_x, cfg.win_y, cfg.win_w, cfg.win_h) {
+        let _ = writeln!(out, "win_x={x}");
+        let _ = writeln!(out, "win_y={y}");
+        let _ = writeln!(out, "win_w={w}");
+        let _ = writeln!(out, "win_h={h}");
+    }
+    if cfg.win_maximized {
+        let _ = writeln!(out, "win_maximized=true");
+    }
     for (idx, ws) in cfg
         .workspaces
         .iter()
@@ -195,6 +209,11 @@ pub fn deserialize_ini(content: &str) -> AppConfig {
             "last_mode" => cfg.last_mode = val,
             "continue_session" => cfg.continue_session = val.trim().eq_ignore_ascii_case("true"),
             "sandbox" => cfg.sandbox = val.trim().eq_ignore_ascii_case("true"),
+            "win_x" => cfg.win_x = val.trim().parse::<i32>().ok(),
+            "win_y" => cfg.win_y = val.trim().parse::<i32>().ok(),
+            "win_w" => cfg.win_w = val.trim().parse::<i32>().ok(),
+            "win_h" => cfg.win_h = val.trim().parse::<i32>().ok(),
+            "win_maximized" => cfg.win_maximized = val.trim().eq_ignore_ascii_case("true"),
             _ => {
                 if let Some(num_str) = key.strip_prefix("workspace_")
                     && let Ok(idx) = num_str.parse::<usize>()
@@ -324,6 +343,11 @@ mod tests {
             last_mode: "accept-edits".to_string(),
             continue_session: true,
             sandbox: true,
+            win_x: Some(120),
+            win_y: Some(80),
+            win_w: Some(820),
+            win_h: Some(700),
+            win_maximized: true,
         };
         cfg.push_workspace("C:\\Antigravity");
 

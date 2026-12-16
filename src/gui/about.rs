@@ -5,7 +5,9 @@ use std::sync::Once;
 
 use super::ffi::*;
 use super::helpers::to_wide;
-use super::modal::{ModalLoopOptions, run_modal_window};
+use super::modal::{
+    ModalLoopOptions, ModalWindowSpec, handle_modal_theme_message, run_modal_window,
+};
 
 const ABOUT_WINDOW_CLASS: &str = "AgyLauncherAboutDialogClass";
 const ABOUT_TITLE: &str = "バージョン情報";
@@ -60,6 +62,9 @@ fn mark_about_closed(hwnd: HWND) {
 }
 
 fn handle_about_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
+    if let Some(res) = handle_modal_theme_message(hwnd, msg, w_param, l_param) {
+        return res;
+    }
     match msg {
         DM_GETDEFID => (DC_HASDEFID << 16) | (IDOK as LRESULT),
         WM_COMMAND => {
@@ -100,24 +105,27 @@ fn ensure_about_class() -> Vec<u16> {
 pub(crate) fn show_about_dialog(parent: HWND) {
     let class_w = ensure_about_class();
     let _ = run_modal_window(
-        parent,
-        &class_w,
-        ABOUT_TITLE,
-        (ABOUT_CLIENT_W, ABOUT_CLIENT_H),
+        ModalWindowSpec {
+            parent,
+            class_w: &class_w,
+            title: ABOUT_TITLE,
+            client_size_96: (ABOUT_CLIENT_W, ABOUT_CLIENT_H),
+            resizable: false,
+        },
         |ctx, client_w, client_h| {
             let margin = ctx.s(14);
             let content_w = client_w - margin * 2;
-            let btn_h = ctx.s(30);
+            let btn_h = ctx.s(32);
             let ok_w = ctx.s(96);
             let btn_y = client_h - margin - btn_h;
             let info_h = (btn_y - margin - ctx.s(12)).max(ctx.s(84));
 
             let info_text = format_about_summary_text();
             let info_edit = ctx.create_child(
-                WS_EX_CLIENTEDGE,
+                0,
                 "EDIT",
                 &info_text,
-                WS_TABSTOP | ES_MULTILINE | ES_READONLY | ES_AUTOHSCROLL,
+                WS_TABSTOP | ES_MULTILINE | ES_READONLY | ES_AUTOHSCROLL | WS_BORDER,
                 (margin, margin, content_w, info_h),
                 IDC_ABOUT_INFO_EDIT,
             );

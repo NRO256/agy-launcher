@@ -1,8 +1,10 @@
+use std::path::Path;
+
 use crate::catalog::{Catalog, EffortOption, ModelGroup};
 use crate::command::{LaunchSpec, build_preview_command, validate_workspace_str};
 use crate::config::{AppConfig, DataPaths, atomic_write_file};
 use crate::gui::controls::ControlHandles;
-use crate::gui::theme::{QuotaTone, classify_quota_tone};
+use crate::gui::theme::{QuotaTone, StatusTone, classify_quota_tone};
 use crate::plugin::{PluginInfo, PluginListState, PluginValidateReport};
 use crate::quota::{QuotaReport, format_quota_for_model, min_remaining_pct_for_model};
 
@@ -48,9 +50,9 @@ pub struct AppState {
     pub initial_model_matched: bool,
     pub is_refreshing: bool,
     pub pending_catalog_reload: bool,
-    pub preview_has_error: bool,
+    pub preview_tone: QuotaTone,
     pub status_text: String,
-    pub status_is_warn: bool,
+    pub status_tone: StatusTone,
     pub quota_state: QuotaState,
     pub quota_announce_on_complete: bool,
     pub handles: ControlHandles,
@@ -84,9 +86,9 @@ impl AppState {
             initial_model_matched: false,
             is_refreshing: false,
             pending_catalog_reload: false,
-            preview_has_error: false,
+            preview_tone: QuotaTone::Normal,
             status_text: String::new(),
-            status_is_warn: false,
+            status_tone: StatusTone::Normal,
             quota_state: QuotaState::Loading,
             quota_announce_on_complete: false,
             handles: ControlHandles::default(),
@@ -227,7 +229,7 @@ impl AppState {
 
         self.selected_mode_idx = self.find_mode_index(&prev_mode_val);
         self.status_text = self.format_catalog_status();
-        self.status_is_warn = false;
+        self.status_tone = StatusTone::Normal;
     }
 
     pub fn build_launch_spec(&self, workspace_input: &str) -> Result<LaunchSpec, String> {
@@ -267,15 +269,35 @@ impl AppState {
         build_preview_command(&spec)
     }
 
-    pub fn build_preview_text(&self, workspace_input: &str) -> String {
-        match self.build_copy_command(workspace_input) {
-            Ok(cmd) => cmd,
-            Err(e) => format!("エラー: {e}"),
+    pub fn build_preview_text_and_tone(&self, workspace_input: &str) -> (String, QuotaTone) {
+        let trimmed = workspace_input.trim();
+        if trimmed.is_empty() {
+            return (
+                "[入力待ち] ワークスペースフォルダを指定してください".to_string(),
+                QuotaTone::Warning,
+            );
+        }
+        match self.build_copy_command(trimmed) {
+            Ok(cmd) => {
+                if !Path::new(trimmed).is_dir() {
+                    (
+                        format!("[警告] 指定フォルダが見つかりません — {cmd}"),
+                        QuotaTone::Warning,
+                    )
+                } else {
+                    (cmd, QuotaTone::Normal)
+                }
+            }
+            Err(e) => (format!("エラー: {e}"), QuotaTone::Danger),
         }
     }
 
+    pub fn build_preview_text(&self, workspace_input: &str) -> String {
+        self.build_preview_text_and_tone(workspace_input).0
+    }
+
     pub fn has_preview_error(&self, workspace_input: &str) -> bool {
-        self.build_copy_command(workspace_input).is_err()
+        self.build_preview_text_and_tone(workspace_input).1 == QuotaTone::Danger
     }
 
     pub fn save_config(&mut self, current_workspace: &str) -> Result<(), String> {
@@ -303,12 +325,31 @@ impl AppState {
     }
 
     pub fn set_live_status_prefix(&mut self, prefix: &str) {
-        self.set_live_status_prefix_with_warn(prefix, false);
+        self.set_live_status_with_tone(prefix, StatusTone::Normal);
     }
 
-    pub fn set_live_status_prefix_with_warn(&mut self, prefix: &str, is_warn: bool) {
+    pub fn set_live_status_with_tone(&mut self, prefix: &str, tone: StatusTone) {
         self.status_text = self.format_status(prefix);
-        self.status_is_warn = is_warn;
+        self.status_tone = tone;
+    }
+
+    pub fn format_persistent_status(&self) -> String {
+        match self.active_tab {
+            ActiveTab::Launch => self.format_catalog_status(),
+            ActiveTab::Plugins => match &self.plugin_list_state {
+                PluginListState::Loaded(list) => {
+                    self.format_status(&format!("プラグイン一覧: {}件", list.len()))
+                }
+                PluginListState::Failed(_) => self.format_status("プラグイン一覧: 取得失敗"),
+                PluginListState::Loading => self.format_status("プラグイン一覧を取得中..."),
+                PluginListState::Idle => self.format_catalog_status(),
+            },
+        }
+    }
+
+    pub fn restore_persistent_status(&mut self) {
+        self.status_text = self.format_persistent_status();
+        self.status_tone = StatusTone::Normal;
     }
 
     pub fn initial_status_label(&self) -> String {
@@ -371,6 +412,19 @@ impl AppState {
         match &self.plugin_list_state {
             PluginListState::Loaded(list) => list.as_slice(),
             _ => &[],
+        }
+    }
+
+    pub fn plugin_empty_banner_text(&self) -> Option<&'static str> {
+        match &self.plugin_list_state {
+            PluginListState::Loading => Some("プラグイン一覧を読み込んでいます..."),
+            PluginListState::Failed(_) => {
+                Some("プラグイン一覧の取得に失敗しました（「更新」で再試行できます）")
+            }
+            PluginListState::Loaded(list) if list.is_empty() => Some(
+                "インストール済みのプラグインはありません。\n「インストール...」または「インポート...」から追加できます。",
+            ),
+            _ => None,
         }
     }
 
@@ -624,19 +678,19 @@ mod tests {
     }
 
     #[test]
-    fn test_status_warn_flag_and_pending_plugin_dialog_state() {
+    fn test_status_tone_and_pending_plugin_dialog_state() {
         let mut state = AppState::new(AppConfig::default(), Catalog::fallback(), test_paths());
-        assert!(!state.status_is_warn);
+        assert_eq!(state.status_tone, StatusTone::Normal);
         assert!(state.pending_plugin_dialog.is_none());
 
-        state.set_live_status_prefix_with_warn(
+        state.set_live_status_with_tone(
             "ドロップされた項目に plugin.json が見つかりませんでした",
-            true,
+            StatusTone::Warning,
         );
-        assert!(state.status_is_warn);
+        assert_eq!(state.status_tone, StatusTone::Warning);
 
         state.set_live_status_prefix("プラグイン一覧: 2件");
-        assert!(!state.status_is_warn);
+        assert_eq!(state.status_tone, StatusTone::Normal);
 
         state.pending_plugin_dialog = Some(PendingPluginDialog::Error {
             title: "検証エラー".to_string(),

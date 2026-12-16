@@ -4,9 +4,10 @@ use crate::app::ActiveTab;
 
 use super::ffi::*;
 use super::helpers::{scale_dpi, set_window_text, to_wide};
+use super::theme::{apply_classic_on_dark_theme, apply_control_theme, apply_listview_theme};
 
-pub(crate) const DEFAULT_CLIENT_W: i32 = 720;
-pub(crate) const DEFAULT_CLIENT_H: i32 = 630;
+pub(crate) const DEFAULT_CLIENT_W: i32 = 740;
+pub(crate) const DEFAULT_CLIENT_H: i32 = 640;
 pub(crate) const MIN_CLIENT_W: i32 = 640;
 pub(crate) const MIN_CLIENT_H: i32 = 615;
 
@@ -171,6 +172,50 @@ impl ControlHandles {
             self.plugin_detail_edit,
         ]
     }
+
+    pub fn label_hwnds(&self) -> [HWND; 10] {
+        [
+            self.ws_label,
+            self.model_label,
+            self.quota_label,
+            self.effort_label,
+            self.mode_label,
+            self.perm_group,
+            self.preview_label,
+            self.plugin_list_label,
+            self.plugin_detail_label,
+            self.status_label,
+        ]
+    }
+
+    pub fn is_tab_page_static_or_check(&self, ctrl: HWND) -> bool {
+        if ctrl == 0 {
+            return false;
+        }
+        [
+            self.ws_label,
+            self.model_label,
+            self.quota_label,
+            self.effort_label,
+            self.mode_label,
+            self.continue_chk,
+            self.sandbox_chk,
+            self.skip_perm_chk,
+            self.perm_group,
+            self.preview_label,
+            self.plugin_list_label,
+            self.plugin_detail_label,
+        ]
+        .contains(&ctrl)
+    }
+
+    pub fn is_readonly_edit(&self, ctrl: HWND) -> bool {
+        ctrl != 0
+            && (ctrl == self.quota_edit
+                || ctrl == self.preview_edit
+                || ctrl == self.status_edit
+                || ctrl == self.plugin_detail_edit)
+    }
 }
 
 fn create_child(
@@ -278,13 +323,13 @@ pub(crate) fn create_controls(parent: HWND, h_inst: HINSTANCE) -> ControlHandles
     let quota_edit = readonly_edit(IDC_QUOTA_EDIT);
     let effort_label = label("推論の深さ(&E):", IDC_EFFORT_LABEL);
     let effort_combo = combo(CBS_DROPDOWNLIST, IDC_EFFORT_COMBO);
-    let mode_label = label_center("実行モード(&P):", IDC_MODE_LABEL);
-    let mode_combo = combo(CBS_DROPDOWNLIST, IDC_MODE_COMBO);
     let continue_chk = button(
         "直近の会話を再開する(&U)（--continue）",
         BS_AUTOCHECKBOX,
         IDC_CONTINUE_CHK,
     );
+    let mode_label = label_center("実行モード(&P):", IDC_MODE_LABEL);
+    let mode_combo = combo(CBS_DROPDOWNLIST, IDC_MODE_COMBO);
     let sandbox_chk = button(
         "サンドボックスを有効にする(&S)",
         BS_AUTOCHECKBOX,
@@ -304,7 +349,14 @@ pub(crate) fn create_controls(parent: HWND, h_inst: HINSTANCE) -> ControlHandles
         IDC_PERM_GROUP,
     );
     let preview_label = label("実行コマンドプレビュー(&V):", IDC_PREVIEW_LABEL);
-    let preview_edit = readonly_edit(IDC_PREVIEW_EDIT);
+    let preview_edit = create_child(
+        parent,
+        h_inst,
+        "EDIT",
+        "",
+        ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP | WS_BORDER,
+        IDC_PREVIEW_EDIT,
+    );
     let copy_btn = button("コピー(&Y)", BS_PUSHBUTTON, IDC_COPY_BTN);
 
     // 2. プラグイン管理タブのコントロール群（ラベルの直後に紐付く操作コントロールを配置）
@@ -318,7 +370,7 @@ pub(crate) fn create_controls(parent: HWND, h_inst: HINSTANCE) -> ControlHandles
         IDC_PLUGIN_LISTVIEW,
     );
     unsafe {
-        let ex_style = (LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES) as LPARAM;
+        let ex_style = (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as LPARAM;
         SendMessageW(
             plugin_listview,
             LVM_SETEXTENDEDLISTVIEWSTYLE,
@@ -461,12 +513,28 @@ pub(crate) fn show_tab_controls(handles: &ControlHandles, active_tab: ActiveTab)
     }
 }
 
-pub(crate) fn apply_fonts(handles: &ControlHandles, ui_font: HFONT, mono_font: HFONT) {
+pub(crate) fn apply_fonts(
+    handles: &ControlHandles,
+    ui_font: HFONT,
+    label_font: HFONT,
+    mono_font: HFONT,
+) {
+    let labels = handles.label_hwnds();
     if ui_font != 0 {
         for hwnd in handles.all_hwnds() {
-            if hwnd != 0 && hwnd != handles.preview_edit {
+            if hwnd != 0 && hwnd != handles.preview_edit && !labels.contains(&hwnd) {
                 unsafe {
                     SendMessageW(hwnd, WM_SETFONT, ui_font as WPARAM, 1);
+                }
+            }
+        }
+    }
+    let resolved_label_font = if label_font != 0 { label_font } else { ui_font };
+    if resolved_label_font != 0 {
+        for hwnd in labels {
+            if hwnd != 0 {
+                unsafe {
+                    SendMessageW(hwnd, WM_SETFONT, resolved_label_font as WPARAM, 1);
                 }
             }
         }
@@ -479,6 +547,50 @@ pub(crate) fn apply_fonts(handles: &ControlHandles, ui_font: HFONT, mono_font: H
     }
 }
 
+pub(crate) fn apply_theme_to_controls(
+    handles: &ControlHandles,
+    high_contrast: bool,
+    dark_mode: bool,
+) {
+    for hwnd in [
+        handles.ws_combo,
+        handles.ws_browse,
+        handles.model_combo,
+        handles.model_refresh,
+        handles.quota_edit,
+        handles.effort_combo,
+        handles.mode_combo,
+        handles.preview_edit,
+        handles.copy_btn,
+        handles.status_edit,
+        handles.open_btn,
+        handles.close_btn,
+        handles.plugin_refresh_btn,
+        handles.plugin_enable_btn,
+        handles.plugin_disable_btn,
+        handles.plugin_validate_btn,
+        handles.plugin_open_dir_btn,
+        handles.plugin_uninstall_btn,
+        handles.plugin_install_btn,
+        handles.plugin_import_btn,
+        handles.plugin_detail_edit,
+    ] {
+        apply_control_theme(hwnd, high_contrast, dark_mode);
+    }
+
+    for hwnd in [
+        handles.tab_ctrl,
+        handles.continue_chk,
+        handles.sandbox_chk,
+        handles.skip_perm_chk,
+        handles.perm_group,
+    ] {
+        apply_classic_on_dark_theme(hwnd, high_contrast, dark_mode);
+    }
+
+    apply_listview_theme(handles.plugin_listview, high_contrast, dark_mode);
+}
+
 pub(crate) fn layout_controls(handles: &ControlHandles, client_w: i32, client_h: i32, dpi: u32) {
     let s = |v: i32| scale_dpi(v, dpi);
     let outer_margin = s(12);
@@ -486,7 +598,7 @@ pub(crate) fn layout_controls(handles: &ControlHandles, client_w: i32, client_h:
     let ctrl_h = s(28);
     let label_h = s(20);
     let action_btn_w = s(112);
-    let action_btn_h = s(34);
+    let action_btn_h = s(32);
 
     let full_w = (client_w - outer_margin * 2).max(s(320));
     let safe_h = client_h.max(s(400));
@@ -561,6 +673,7 @@ fn layout_launch_tab(handles: &ControlHandles, page_rc: &RECT, dpi: u32) {
     let s = |v: i32| scale_dpi(v, dpi);
     let inner_x = page_rc.left + s(12);
     let content_w = (page_rc.right - page_rc.left - s(24)).max(s(280));
+    let inner_bottom = (page_rc.bottom - s(10)).max(page_rc.top + s(200));
     let gap = s(8);
     let row_gap = s(8);
     let label_h = s(20);
@@ -601,13 +714,17 @@ fn layout_launch_tab(handles: &ControlHandles, page_rc: &RECT, dpi: u32) {
     move_ctrl(handles.effort_label, inner_x, y, content_w, label_h);
     y += label_h + s(2);
     move_ctrl(handles.effort_combo, inner_x, y, content_w, combo_drop_h);
-    y += ctrl_h + row_gap;
+    y += ctrl_h + s(6);
 
-    // 権限設定グループ
+    // 会話再開オプション（権限設定から分離）
+    move_ctrl(handles.continue_chk, inner_x, y, content_w, s(24));
+    y += s(24) + s(6);
+
+    // 権限設定グループ（実行モード・サンドボックス・権限確認スキップ）
     let group_top = y;
     let grp_x = inner_x + s(12);
     let grp_w = (content_w - s(24)).max(s(200));
-    y += s(20);
+    y += s(22);
     move_ctrl(handles.mode_label, grp_x, y, s(120), label_h);
     move_ctrl(
         handles.mode_combo,
@@ -617,8 +734,6 @@ fn layout_launch_tab(handles: &ControlHandles, page_rc: &RECT, dpi: u32) {
         combo_drop_h,
     );
     y += ctrl_h + s(6);
-    move_ctrl(handles.continue_chk, grp_x, y, grp_w, s(24));
-    y += s(26);
     move_ctrl(handles.sandbox_chk, grp_x, y, grp_w, s(24));
     y += s(26);
     move_ctrl(handles.skip_perm_chk, grp_x, y, grp_w, s(24));
@@ -632,10 +747,11 @@ fn layout_launch_tab(handles: &ControlHandles, page_rc: &RECT, dpi: u32) {
     );
     y += row_gap;
 
-    // プレビュー
+    // プレビュー（縦リサイズ時に残り領域へ追従拡張）
     move_ctrl(handles.preview_label, inner_x, y, content_w, label_h);
     y += label_h + s(2);
-    move_ctrl(handles.preview_edit, inner_x, y, field_w, ctrl_h);
+    let preview_h = (inner_bottom - y).max(s(36));
+    move_ctrl(handles.preview_edit, inner_x, y, field_w, preview_h);
     move_ctrl(handles.copy_btn, inner_x + field_w + gap, y, btn_w, ctrl_h);
 }
 
@@ -648,10 +764,10 @@ fn layout_plugin_tab(handles: &ControlHandles, page_rc: &RECT, dpi: u32) {
     let total_h = inner_bottom - inner_top;
 
     let ctrl_h = s(28);
-    let btn_h = s(30);
+    let btn_h = s(28);
     let label_h = s(20);
     let refresh_w = s(96);
-    let btn_gap = s(6);
+    let btn_gap = s(8);
 
     // 固定行の高さ合計
     let fixed_h = ctrl_h + s(6) + btn_h + s(6) + btn_h + s(8) + label_h + s(2) + s(6);
@@ -683,14 +799,12 @@ fn layout_plugin_tab(handles: &ControlHandles, page_rc: &RECT, dpi: u32) {
     update_plugin_list_columns(handles.plugin_listview, content_w, dpi);
     y += list_h + s(6);
 
-    // 3. 操作ボタン行 1（5 ボタン比例配分）
-    let avail_row1 = (content_w - btn_gap * 4).max(s(250));
-    let w_enable = (avail_row1 * 14) / 100;
-    let w_disable = (avail_row1 * 14) / 100;
-    let w_validate = (avail_row1 * 13) / 100;
-    let w_open_dir = (avail_row1 * 28) / 100;
-    let w_uninstall =
-        (content_w - btn_gap * 4 - w_enable - w_disable - w_validate - w_open_dir).max(s(100));
+    // 3. 操作ボタン行 1（選択プラグインに対する通常操作 4 ボタン）
+    let avail_row1 = (content_w - btn_gap * 3).max(s(320));
+    let w_enable = (avail_row1 * 22) / 100;
+    let w_disable = (avail_row1 * 22) / 100;
+    let w_validate = (avail_row1 * 22) / 100;
+    let w_open_dir = (avail_row1 - w_enable - w_disable - w_validate).max(s(132));
 
     let mut bx = inner_x;
     move_ctrl(handles.plugin_enable_btn, bx, y, w_enable, btn_h);
@@ -700,19 +814,25 @@ fn layout_plugin_tab(handles: &ControlHandles, page_rc: &RECT, dpi: u32) {
     move_ctrl(handles.plugin_validate_btn, bx, y, w_validate, btn_h);
     bx += w_validate + btn_gap;
     move_ctrl(handles.plugin_open_dir_btn, bx, y, w_open_dir, btn_h);
-    bx += w_open_dir + btn_gap;
-    move_ctrl(handles.plugin_uninstall_btn, bx, y, w_uninstall, btn_h);
     y += btn_h + s(6);
 
-    // 4. 操作ボタン行 2（追加操作）
-    let w_install = s(164);
-    let w_import = s(154);
+    // 4. 操作ボタン行 2（左: 追加操作、右端: 破壊的操作を視覚分離）
+    let w_install = s(156);
+    let w_import = s(148);
+    let w_uninstall = s(172);
     move_ctrl(handles.plugin_install_btn, inner_x, y, w_install, btn_h);
     move_ctrl(
         handles.plugin_import_btn,
-        inner_x + w_install + s(8),
+        inner_x + w_install + btn_gap,
         y,
         w_import,
+        btn_h,
+    );
+    move_ctrl(
+        handles.plugin_uninstall_btn,
+        inner_x + content_w - w_uninstall,
+        y,
+        w_uninstall,
         btn_h,
     );
     y += btn_h + s(8);
