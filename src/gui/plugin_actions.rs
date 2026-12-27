@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::path::Path;
 use std::ptr::null;
 
-use crate::app::{ActiveTab, PendingPluginDialog};
+use crate::app::{ActiveTab, PendingDialog};
 use crate::plugin::validate::{detect_dropped_plugin_dir, validate_plugin_name};
 use crate::plugin::{PluginInfo, PluginListState, PluginOpKind};
 use crate::process::{
@@ -17,7 +17,9 @@ use super::controls::{
     show_tab_controls,
 };
 use super::ffi::*;
-use super::helpers::{ask_confirm_default_no, set_window_text, show_error_dialog, to_wide};
+use super::helpers::{
+    ask_confirm_default_no, get_window_dpi, scale_dpi, set_window_text, show_error_dialog, to_wide,
+};
 use super::plugin_dialogs::{
     show_import_plugin_dialog, show_install_plugin_dialog, show_validate_result_dialog,
 };
@@ -52,7 +54,7 @@ pub(super) fn switch_active_tab(hwnd: HWND, next_tab: ActiveTab, move_focus: boo
     let prep = with_state_mut(|s| {
         let changed = s.active_tab != next_tab;
         s.active_tab = next_tab;
-        if changed && !s.plugin_busy && !s.is_refreshing {
+        if changed && !s.is_any_operation_busy() && !s.is_refreshing {
             s.restore_persistent_status();
         }
         let need_lazy_load = next_tab == ActiveTab::Plugins && !s.plugin_loaded_once;
@@ -63,33 +65,69 @@ pub(super) fn switch_active_tab(hwnd: HWND, next_tab: ActiveTab, move_focus: boo
             changed,
             need_lazy_load,
             s.plugin_busy,
+            s.maintenance_busy,
             has_sel,
             enabled,
             s.plugin_detail_text.clone(),
+            s.maintenance_output_text.clone(),
             s.status_text.clone(),
         )
     });
 
-    let Some((handles, changed, need_lazy_load, busy, has_sel, enabled, detail_text, status_text)) =
-        prep
+    let Some((
+        handles,
+        changed,
+        need_lazy_load,
+        plugin_busy,
+        maint_busy,
+        has_sel,
+        enabled,
+        detail_text,
+        maint_output_text,
+        status_text,
+    )) = prep
     else {
         return;
     };
 
     show_tab_controls(&handles, next_tab);
+    if hwnd != 0 {
+        unsafe {
+            RedrawWindow(
+                hwnd,
+                null(),
+                0,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            );
+        }
+    }
     if changed {
         set_window_text(handles.status_edit, &status_text);
         invalidate_ctrl(handles.status_edit);
     }
-    if next_tab == ActiveTab::Plugins {
-        set_window_text(handles.plugin_detail_edit, &detail_text);
-        sync_plugin_buttons_and_focus(&handles, busy, has_sel, enabled);
+    match next_tab {
+        ActiveTab::Launch => {}
+        ActiveTab::Plugins => {
+            set_window_text(handles.plugin_detail_edit, &detail_text);
+            sync_plugin_buttons_and_focus(&handles, plugin_busy, has_sel, enabled);
+        }
+        ActiveTab::Maintenance => {
+            set_window_text(handles.maint_output_edit, &maint_output_text);
+            super::maintenance_actions::sync_maintenance_buttons_and_focus(&handles, maint_busy);
+        }
     }
 
     if move_focus {
         let focus_target = match next_tab {
             ActiveTab::Launch => handles.ws_combo,
             ActiveTab::Plugins => handles.plugin_listview,
+            ActiveTab::Maintenance => {
+                if maint_busy {
+                    handles.maint_output_edit
+                } else {
+                    handles.maint_update_btn
+                }
+            }
         };
         if focus_target != 0 {
             unsafe {
@@ -99,11 +137,7 @@ pub(super) fn switch_active_tab(hwnd: HWND, next_tab: ActiveTab, move_focus: boo
     }
 
     if changed {
-        let label = match next_tab {
-            ActiveTab::Launch => "起動タブ",
-            ActiveTab::Plugins => "プラグイン管理タブ",
-        };
-        announce_uia(hwnd, label);
+        announce_uia(hwnd, next_tab.label_ja());
     }
 
     if need_lazy_load {
@@ -119,8 +153,8 @@ pub(super) fn on_main_tab_selchange(hwnd: HWND) {
         return;
     }
     let idx = unsafe { SendMessageW(handles.tab_ctrl, TCM_GETCURSEL, 0, 0) };
-    let next_tab = if idx == 1 {
-        ActiveTab::Plugins
+    let next_tab = if idx >= 0 {
+        ActiveTab::from_tab_index(idx as usize)
     } else {
         ActiveTab::Launch
     };
@@ -456,6 +490,9 @@ pub(super) fn on_plugin_list_context_menu(hwnd: HWND, l_param: LPARAM) {
             )
         };
         if sel >= 0 {
+            unsafe {
+                SendMessageW(handles.plugin_listview, LVM_ENSUREVISIBLE, sel as WPARAM, 0);
+            }
             let mut rc = RECT {
                 left: LVIR_BOUNDS,
                 ..Default::default()
@@ -472,6 +509,13 @@ pub(super) fn on_plugin_list_context_menu(hwnd: HWND, l_param: LPARAM) {
                 pt.x = rc.left + 24;
                 pt.y = rc.bottom;
             }
+        }
+        let mut client_rc = RECT::default();
+        if unsafe { GetClientRect(handles.plugin_listview, &raw mut client_rc) } != 0 {
+            let max_x = (client_rc.right - 1).max(client_rc.left);
+            let max_y = (client_rc.bottom - 1).max(client_rc.top);
+            pt.x = pt.x.clamp(client_rc.left, max_x);
+            pt.y = pt.y.clamp(client_rc.top, max_y);
         }
         unsafe {
             ClientToScreen(handles.plugin_listview, &raw mut pt);
@@ -562,11 +606,23 @@ pub(super) fn on_plugin_list_custom_draw(
         CDDS_POSTPAINT => {
             let banner = with_state(|s| s.plugin_empty_banner_text()).flatten();
             if let Some(msg) = banner {
+                let lv = cd.nmcd.hdr.hwndFrom;
+                let dpi = get_window_dpi(lv);
                 let mut rc = RECT::default();
-                if unsafe { GetClientRect(cd.nmcd.hdr.hwndFrom, &raw mut rc) } != 0 {
-                    rc.top += 34;
-                    rc.left += 16;
-                    rc.right -= 16;
+                if unsafe { GetClientRect(lv, &raw mut rc) } != 0 {
+                    let header_h = unsafe {
+                        let h_hdr = SendMessageW(lv, LVM_GETHEADER, 0, 0) as HWND;
+                        let mut h_rc = RECT::default();
+                        if h_hdr != 0 && GetWindowRect(h_hdr, &raw mut h_rc) != 0 {
+                            (h_rc.bottom - h_rc.top).max(0)
+                        } else {
+                            scale_dpi(28, dpi)
+                        }
+                    };
+                    let pad_x = scale_dpi(16, dpi);
+                    rc.top += header_h + scale_dpi(6, dpi);
+                    rc.left += pad_x;
+                    rc.right -= pad_x;
                     if rc.bottom > rc.top && rc.right > rc.left {
                         let palette = ThemePalette::for_mode(dark_mode);
                         let wide = to_wide(msg);
@@ -782,12 +838,12 @@ pub(super) fn on_plugin_op_done(hwnd: HWND) {
 
     let pending_dialog = if let Some(report) = res.validate_report.as_ref() {
         let label = report.name.clone().unwrap_or_else(|| res.target.clone());
-        Some(PendingPluginDialog::ValidateResult {
+        Some(PendingDialog::ValidateResult {
             label,
             report_text: report.format_full_report(),
         })
     } else if !res.success {
-        Some(PendingPluginDialog::Error {
+        Some(PendingDialog::Error {
             title: format!("{}エラー", res.op.label_ja()),
             message: res.summary.clone(),
         })
@@ -818,7 +874,7 @@ pub(super) fn on_plugin_op_done(hwnd: HWND) {
         s.set_live_status_with_tone(&res.summary, op_tone);
         let immediate_dialog = if s.modal_open {
             if let Some(dlg) = pending_dialog {
-                s.pending_plugin_dialog = Some(dlg);
+                s.push_pending_dialog(dlg);
             }
             None
         } else {
@@ -861,34 +917,31 @@ pub(super) fn on_plugin_op_done(hwnd: HWND) {
     }
 }
 
-fn present_plugin_dialog(hwnd: HWND, dialog: PendingPluginDialog) {
+fn present_plugin_dialog(hwnd: HWND, dialog: PendingDialog) {
     match dialog {
-        PendingPluginDialog::ValidateResult { label, report_text } => {
+        PendingDialog::ValidateResult { label, report_text } => {
             show_validate_result_dialog(hwnd, &label, &report_text);
         }
-        PendingPluginDialog::Error { title, message } => {
+        PendingDialog::Error { title, message } => {
             show_error_dialog(hwnd, &title, &message);
         }
     }
 }
 
-pub(super) fn flush_pending_plugin_dialog(hwnd: HWND) {
+pub(super) fn flush_one_pending_dialog(hwnd: HWND) {
     if hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 {
         return;
     }
-    while let Some(dlg) = with_state_mut(|s| {
+    let next = with_state_mut(|s| {
         if s.modal_open {
             None
         } else {
-            s.pending_plugin_dialog.take()
+            s.pop_pending_dialog()
         }
     })
-    .flatten()
-    {
+    .flatten();
+    if let Some(dlg) = next {
         present_plugin_dialog(hwnd, dlg);
-        if unsafe { IsWindow(hwnd) } == 0 {
-            break;
-        }
     }
 }
 

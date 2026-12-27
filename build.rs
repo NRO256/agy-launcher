@@ -85,13 +85,39 @@ fn main() {
             .join("assets")
             .join("agy-launcher.ico");
         println!("cargo:rerun-if-changed={}", ico_path.display());
-        if let Ok(ico_bytes) = std::fs::read(&ico_path)
-            && let Some(res_bytes) = compile_ico_to_res(&ico_bytes)
-            && let Ok(out_dir) = std::env::var("OUT_DIR")
-        {
-            let res_path = PathBuf::from(out_dir).join("agy_launcher_icon.res");
-            if std::fs::write(&res_path, &res_bytes).is_ok() {
-                println!("cargo:rustc-link-arg-bins={}", res_path.display());
+        match std::fs::read(&ico_path) {
+            Ok(ico_bytes) => match compile_ico_to_res(&ico_bytes) {
+                Some(res_bytes) => match std::env::var("OUT_DIR") {
+                    Ok(out_dir) => {
+                        let res_path = PathBuf::from(out_dir).join("agy_launcher_icon.res");
+                        match std::fs::write(&res_path, &res_bytes) {
+                            Ok(()) => {
+                                println!("cargo:rustc-link-arg-bins={}", res_path.display());
+                            }
+                            Err(e) => {
+                                println!(
+                                    "cargo:warning=アイコンリソースファイルの書き出しに失敗しました ({}): {e}",
+                                    res_path.display()
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        println!("cargo:warning=OUT_DIR 環境変数の取得に失敗しました: {e}");
+                    }
+                },
+                None => {
+                    println!(
+                        "cargo:warning=アイコンファイルの形式が不正なため埋め込みをスキップしました ({})",
+                        ico_path.display()
+                    );
+                }
+            },
+            Err(e) => {
+                println!(
+                    "cargo:warning=アイコンファイルの読み込みに失敗しました ({}): {e}",
+                    ico_path.display()
+                );
             }
         }
     }

@@ -50,13 +50,16 @@ pub(crate) const WS_VSCROLL: DWORD = 0x0020_0000;
 pub(crate) const WS_HSCROLL: DWORD = 0x0010_0000;
 pub(crate) const WS_BORDER: DWORD = 0x0080_0000;
 pub(crate) const WS_EX_DLGMODALFRAME: DWORD = 0x0000_0001;
+pub(crate) const WS_EX_TRANSPARENT: DWORD = 0x0000_0020;
 
 pub(crate) const CW_USEDEFAULT: i32 = 0x8000_0000_u32 as i32;
 pub(crate) const SW_HIDE: i32 = 0;
 pub(crate) const SW_SHOWNORMAL: i32 = 1;
+pub(crate) const SW_SHOWMINIMIZED: i32 = 2;
 pub(crate) const SW_SHOWMAXIMIZED: i32 = 3;
 pub(crate) const SW_SHOW: i32 = 5;
 pub(crate) const SW_RESTORE: i32 = 9;
+pub(crate) const WPF_RESTORETOMAXIMIZED: UINT = 0x0002;
 pub(crate) const HWND_BOTTOM: isize = 1;
 pub(crate) const SWP_NOSIZE: UINT = 0x0001;
 pub(crate) const SWP_NOMOVE: UINT = 0x0002;
@@ -118,6 +121,7 @@ pub(crate) const CBN_SELCHANGE: u16 = 1;
 pub(crate) const CBN_EDITCHANGE: u16 = 5;
 pub(crate) const CBN_CLOSEUP: u16 = 8;
 pub(crate) const CBN_SELENDCANCEL: u16 = 10;
+pub(crate) const EN_CHANGE: u16 = 0x0300;
 pub(crate) const BN_CLICKED: u16 = 0;
 
 // Messages
@@ -128,6 +132,7 @@ pub(crate) const WM_SETREDRAW: UINT = 0x000B;
 pub(crate) const WM_SETTEXT: UINT = 0x000C;
 pub(crate) const WM_GETTEXT: UINT = 0x000D;
 pub(crate) const WM_GETTEXTLENGTH: UINT = 0x000E;
+pub(crate) const WM_PAINT: UINT = 0x000F;
 pub(crate) const WM_CLOSE: UINT = 0x0010;
 pub(crate) const WM_ERASEBKGND: UINT = 0x0014;
 pub(crate) const WM_SYSCOLORCHANGE: UINT = 0x0015;
@@ -138,6 +143,7 @@ pub(crate) const WM_COPYDATA: UINT = 0x004A;
 pub(crate) const WM_NOTIFY: UINT = 0x004E;
 pub(crate) const WM_CONTEXTMENU: UINT = 0x007B;
 pub(crate) const WM_SETICON: UINT = 0x0080;
+pub(crate) const WM_NCDESTROY: UINT = 0x0082;
 pub(crate) const WM_KEYDOWN: UINT = 0x0100;
 pub(crate) const WM_CHAR: UINT = 0x0102;
 pub(crate) const WM_SYSKEYDOWN: UINT = 0x0104;
@@ -170,6 +176,7 @@ pub(crate) const VK_F10: usize = 0x79;
 
 // System / Accessibility / Theme
 pub(crate) const SPI_GETHIGHCONTRAST: UINT = 0x0042;
+pub(crate) const SPI_SETHIGHCONTRAST: UINT = 0x0043;
 pub(crate) const HCF_HIGHCONTRASTON: DWORD = 0x0000_0001;
 pub(crate) const MONITOR_DEFAULTTONEAREST: DWORD = 0x0000_0002;
 pub(crate) const TRANSPARENT: i32 = 1;
@@ -208,7 +215,9 @@ pub(crate) const RRF_RT_REG_DWORD: DWORD = 0x0000_0010;
 pub(crate) const DT_CENTER: UINT = 0x0001;
 pub(crate) const DT_VCENTER: UINT = 0x0004;
 pub(crate) const DT_WORDBREAK: UINT = 0x0010;
+pub(crate) const DT_SINGLELINE: UINT = 0x0020;
 pub(crate) const DT_NOPREFIX: UINT = 0x0800;
+pub(crate) const PS_SOLID: i32 = 0;
 
 // Clipboard
 pub(crate) const GMEM_MOVEABLE: UINT = 0x0002;
@@ -225,9 +234,12 @@ pub(crate) const ICC_STANDARD_CLASSES: DWORD = 0x0000_4000;
 // Tab Control
 pub(crate) const TCS_TABS: DWORD = 0x0000;
 pub(crate) const TCIF_TEXT: UINT = 0x0001;
+pub(crate) const TCM_GETITEMCOUNT: UINT = 0x1304;
+pub(crate) const TCM_GETITEMRECT: UINT = 0x130A;
 pub(crate) const TCM_GETCURSEL: UINT = 0x130B;
 pub(crate) const TCM_SETCURSEL: UINT = 0x130C;
 pub(crate) const TCM_ADJUSTRECT: UINT = 0x1328;
+pub(crate) const TCM_GETITEMW: UINT = 0x133C;
 pub(crate) const TCM_INSERTITEMW: UINT = 0x133E;
 pub(crate) const TCN_SELCHANGE: UINT = (-551i32) as UINT;
 
@@ -254,6 +266,7 @@ pub(crate) const LVM_GETNEXTITEM: UINT = 0x100C;
 pub(crate) const LVM_GETITEMRECT: UINT = 0x100E;
 pub(crate) const LVM_ENSUREVISIBLE: UINT = 0x1013;
 pub(crate) const LVM_SETCOLUMNWIDTH: UINT = 0x101E;
+pub(crate) const LVM_GETHEADER: UINT = 0x101F;
 pub(crate) const LVM_SETTEXTCOLOR: UINT = 0x1024;
 pub(crate) const LVM_SETTEXTBKCOLOR: UINT = 0x1026;
 pub(crate) const LVM_SETITEMSTATE: UINT = 0x102B;

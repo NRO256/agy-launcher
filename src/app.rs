@@ -1,18 +1,69 @@
+use std::collections::VecDeque;
 use std::path::Path;
 
 use crate::catalog::{Catalog, EffortOption, ModelGroup};
-use crate::command::{LaunchSpec, build_preview_command, validate_workspace_str};
+use crate::command::{
+    LaunchSpec, LaunchTarget, build_preview_command, validate_remote_project,
+    validate_workspace_str,
+};
 use crate::config::{AppConfig, DataPaths, atomic_write_file};
 use crate::gui::controls::ControlHandles;
 use crate::gui::theme::{QuotaTone, StatusTone, classify_quota_tone};
+use crate::maintenance::{MaintenanceOpKind, MaintenanceOpResult};
 use crate::plugin::{PluginInfo, PluginListState, PluginValidateReport};
 use crate::quota::{QuotaReport, format_quota_for_model, min_remaining_pct_for_model};
+
+pub const DEFAULT_MAINTENANCE_OUTPUT_TEXT: &str =
+    "実行したい管理操作のボタンを押すと、ここに実行結果が表示されます。";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveTab {
     #[default]
     Launch,
     Plugins,
+    Maintenance,
+}
+
+impl ActiveTab {
+    pub const fn tab_index(self) -> usize {
+        match self {
+            Self::Launch => 0,
+            Self::Plugins => 1,
+            Self::Maintenance => 2,
+        }
+    }
+
+    pub const fn from_tab_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Plugins,
+            2 => Self::Maintenance,
+            _ => Self::Launch,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Launch => Self::Plugins,
+            Self::Plugins => Self::Maintenance,
+            Self::Maintenance => Self::Launch,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Launch => Self::Maintenance,
+            Self::Plugins => Self::Launch,
+            Self::Maintenance => Self::Plugins,
+        }
+    }
+
+    pub const fn label_ja(self) -> &'static str {
+        match self {
+            Self::Launch => "起動タブ",
+            Self::Plugins => "プラグイン管理タブ",
+            Self::Maintenance => "管理タブ",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,10 +79,33 @@ pub struct ModeItem {
     pub flag_value: Option<String>,
 }
 
+pub const MAX_PENDING_DIALOGS: usize = 8;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PendingPluginDialog {
+pub enum PendingDialog {
     ValidateResult { label: String, report_text: String },
     Error { title: String, message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchSpecError {
+    Workspace(String),
+    RemoteProject(String),
+    Other(String),
+}
+
+impl LaunchSpecError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Workspace(m) | Self::RemoteProject(m) | Self::Other(m) => m,
+        }
+    }
+
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Workspace(m) | Self::RemoteProject(m) | Self::Other(m) => m,
+        }
+    }
 }
 
 pub struct AppState {
@@ -43,6 +117,10 @@ pub struct AppState {
     pub selected_effort_idx: usize,
     pub modes: Vec<ModeItem>,
     pub selected_mode_idx: usize,
+    pub launch_target: LaunchTarget,
+    pub remote_agent: bool,
+    pub remote_project: String,
+    pub remote_control: bool,
     pub continue_session: bool,
     pub sandbox: bool,
     pub dangerously_skip_permissions: bool,
@@ -64,14 +142,23 @@ pub struct AppState {
     pub plugin_loaded_once: bool,
     pub last_validate_report: Option<PluginValidateReport>,
     pub modal_open: bool,
-    pub pending_plugin_dialog: Option<PendingPluginDialog>,
+    pub pending_dialogs: VecDeque<PendingDialog>,
+    pub maintenance_busy: bool,
+    pub maintenance_running_op: Option<MaintenanceOpKind>,
+    pub maintenance_output_text: String,
+    pub last_maintenance_result: Option<MaintenanceOpResult>,
 }
 
 impl AppState {
     pub fn new(config: AppConfig, catalog: Catalog, data_paths: DataPaths) -> Self {
         let modes = build_mode_items(&catalog.help_modes);
+        let launch_target = LaunchTarget::from_config_str(&config.launch_target);
         let mut state = Self {
             hwnd_main: 0,
+            launch_target,
+            remote_agent: config.remote_agent,
+            remote_project: config.remote_project.clone(),
+            remote_control: config.remote_control,
             continue_session: config.continue_session,
             sandbox: config.sandbox,
             config,
@@ -100,7 +187,11 @@ impl AppState {
             plugin_loaded_once: false,
             last_validate_report: None,
             modal_open: false,
-            pending_plugin_dialog: None,
+            pending_dialogs: VecDeque::new(),
+            maintenance_busy: false,
+            maintenance_running_op: None,
+            maintenance_output_text: DEFAULT_MAINTENANCE_OUTPUT_TEXT.to_string(),
+            last_maintenance_result: None,
         };
         state.apply_initial_selection();
         state.status_text = state.format_catalog_status();
@@ -232,14 +323,59 @@ impl AppState {
         self.status_tone = StatusTone::Normal;
     }
 
+    pub fn requires_local_workspace(&self) -> bool {
+        !self.remote_agent && self.launch_target != LaunchTarget::AgentView
+    }
+
     pub fn build_launch_spec(&self, workspace_input: &str) -> Result<LaunchSpec, String> {
-        let ws = validate_workspace_str(workspace_input)?;
+        self.build_launch_spec_detailed(workspace_input)
+            .map_err(LaunchSpecError::into_message)
+    }
+
+    pub fn build_launch_spec_detailed(
+        &self,
+        workspace_input: &str,
+    ) -> Result<LaunchSpec, LaunchSpecError> {
+        let ws = if self.requires_local_workspace() {
+            validate_workspace_str(workspace_input)
+                .map_err(LaunchSpecError::Workspace)?
+                .to_string()
+        } else if workspace_input.trim().is_empty() {
+            String::new()
+        } else {
+            validate_workspace_str(workspace_input)
+                .map_err(LaunchSpecError::Workspace)?
+                .to_string()
+        };
+
+        let remote_project = if self.remote_agent && self.launch_target.uses_model_options() {
+            validate_remote_project(&self.remote_project).map_err(LaunchSpecError::RemoteProject)?
+        } else {
+            None
+        };
+
+        if self.launch_target == LaunchTarget::AgentView {
+            return Ok(LaunchSpec {
+                workspace: ws,
+                target: self.launch_target,
+                remote_agent: self.remote_agent,
+                remote_project: None,
+                remote_control: false,
+                model_id: String::new(),
+                effort: None,
+                mode: None,
+                continue_session: false,
+                sandbox: false,
+                dangerously_skip_permissions: false,
+            });
+        }
+
         let model = self
             .current_model()
-            .ok_or_else(|| "モデルが選択されていません。".to_string())?;
-        let effort_opt = self
-            .current_effort()
-            .ok_or_else(|| "推論の深さが選択されていません。".to_string())?;
+            .ok_or_else(|| LaunchSpecError::Other("モデルが選択されていません。".to_string()))?;
+        let effort_opt = self.current_effort().ok_or_else(|| {
+            LaunchSpecError::Other("推論の深さが選択されていません。".to_string())
+        })?;
 
         let (model_id, effort) = match &effort_opt.variant_model_id {
             Some(vid) => (vid.clone(), None),
@@ -249,18 +385,24 @@ impl AppState {
         let mode = self.current_mode().and_then(|m| m.flag_value.clone());
 
         Ok(LaunchSpec {
-            workspace: ws.to_string(),
+            workspace: ws,
+            target: self.launch_target,
+            remote_agent: self.remote_agent,
+            remote_project,
+            remote_control: !self.remote_agent
+                && self.launch_target == LaunchTarget::Chat
+                && self.remote_control,
             model_id,
             effort,
             mode,
             continue_session: self.continue_session,
-            sandbox: self.sandbox,
-            dangerously_skip_permissions: self.dangerously_skip_permissions,
+            sandbox: !self.remote_agent && self.sandbox,
+            dangerously_skip_permissions: !self.remote_agent && self.dangerously_skip_permissions,
         })
     }
 
     pub fn build_copy_command(&self, workspace_input: &str) -> Result<String, String> {
-        let ws = if workspace_input.trim().is_empty() {
+        let ws = if workspace_input.trim().is_empty() && self.requires_local_workspace() {
             "C:\\"
         } else {
             workspace_input
@@ -271,7 +413,7 @@ impl AppState {
 
     pub fn build_preview_text_and_tone(&self, workspace_input: &str) -> (String, QuotaTone) {
         let trimmed = workspace_input.trim();
-        if trimmed.is_empty() {
+        if self.requires_local_workspace() && trimmed.is_empty() {
             return (
                 "[入力待ち] ワークスペースフォルダを指定してください".to_string(),
                 QuotaTone::Warning,
@@ -279,7 +421,7 @@ impl AppState {
         }
         match self.build_copy_command(trimmed) {
             Ok(cmd) => {
-                if !Path::new(trimmed).is_dir() {
+                if self.requires_local_workspace() && !Path::new(trimmed).is_dir() {
                     (
                         format!("[警告] 指定フォルダが見つかりません — {cmd}"),
                         QuotaTone::Warning,
@@ -317,6 +459,10 @@ impl AppState {
             .current_mode()
             .and_then(|m| m.flag_value.clone())
             .unwrap_or_default();
+        self.config.launch_target = self.launch_target.as_config_str().to_string();
+        self.config.remote_agent = self.remote_agent;
+        self.config.remote_project = self.remote_project.clone();
+        self.config.remote_control = self.remote_control;
         self.config.continue_session = self.continue_session;
         self.config.sandbox = self.sandbox;
 
@@ -344,6 +490,13 @@ impl AppState {
                 PluginListState::Loading => self.format_status("プラグイン一覧を取得中..."),
                 PluginListState::Idle => self.format_catalog_status(),
             },
+            ActiveTab::Maintenance => {
+                if let Some(op) = self.maintenance_running_op {
+                    self.format_status(&format!("管理: {}を実行中...", op.label_ja()))
+                } else {
+                    self.format_status("管理: 準備完了")
+                }
+            }
         }
     }
 
@@ -490,6 +643,37 @@ impl AppState {
                 self.refresh_plugin_detail_text();
             }
         }
+    }
+
+    pub fn apply_maintenance_result(&mut self, res: MaintenanceOpResult) {
+        self.maintenance_busy = false;
+        self.maintenance_running_op = None;
+        self.maintenance_output_text = res.format_output_text();
+        self.last_maintenance_result = Some(res);
+    }
+
+    pub fn clear_maintenance_output(&mut self) {
+        self.maintenance_output_text = DEFAULT_MAINTENANCE_OUTPUT_TEXT.to_string();
+        self.last_maintenance_result = None;
+    }
+
+    pub fn is_any_operation_busy(&self) -> bool {
+        self.plugin_busy || self.maintenance_busy
+    }
+
+    pub fn push_pending_dialog(&mut self, dialog: PendingDialog) {
+        if self.pending_dialogs.len() >= MAX_PENDING_DIALOGS {
+            self.pending_dialogs.pop_front();
+        }
+        self.pending_dialogs.push_back(dialog);
+    }
+
+    pub fn pop_pending_dialog(&mut self) -> Option<PendingDialog> {
+        self.pending_dialogs.pop_front()
+    }
+
+    pub fn has_pending_dialogs(&self) -> bool {
+        !self.pending_dialogs.is_empty()
     }
 }
 
@@ -681,7 +865,7 @@ mod tests {
     fn test_status_tone_and_pending_plugin_dialog_state() {
         let mut state = AppState::new(AppConfig::default(), Catalog::fallback(), test_paths());
         assert_eq!(state.status_tone, StatusTone::Normal);
-        assert!(state.pending_plugin_dialog.is_none());
+        assert!(!state.has_pending_dialogs());
 
         state.set_live_status_with_tone(
             "ドロップされた項目に plugin.json が見つかりませんでした",
@@ -692,14 +876,136 @@ mod tests {
         state.set_live_status_prefix("プラグイン一覧: 2件");
         assert_eq!(state.status_tone, StatusTone::Normal);
 
-        state.pending_plugin_dialog = Some(PendingPluginDialog::Error {
+        state.push_pending_dialog(PendingDialog::Error {
             title: "検証エラー".to_string(),
             message: "詳細エラー".to_string(),
         });
+        assert!(state.has_pending_dialogs());
         assert!(matches!(
-            state.pending_plugin_dialog.take(),
-            Some(PendingPluginDialog::Error { .. })
+            state.pop_pending_dialog(),
+            Some(PendingDialog::Error { .. })
         ));
-        assert!(state.pending_plugin_dialog.is_none());
+        assert!(!state.has_pending_dialogs());
+    }
+
+    #[test]
+    fn test_pending_dialog_queue_fifo_and_capacity_limit() {
+        let mut state = AppState::new(AppConfig::default(), Catalog::fallback(), test_paths());
+        for i in 0..12 {
+            state.push_pending_dialog(PendingDialog::Error {
+                title: format!("t{i}"),
+                message: format!("m{i}"),
+            });
+        }
+        assert_eq!(state.pending_dialogs.len(), MAX_PENDING_DIALOGS);
+        // 古い 0..4 が押し出され、4..12 が FIFO 順で残ること
+        for expected in 4..12 {
+            let dlg = state.pop_pending_dialog().expect("dialog should exist");
+            assert_eq!(
+                dlg,
+                PendingDialog::Error {
+                    title: format!("t{expected}"),
+                    message: format!("m{expected}"),
+                }
+            );
+        }
+        assert!(!state.has_pending_dialogs());
+    }
+
+    #[test]
+    fn test_launch_spec_error_classification() {
+        let mut state = AppState::new(AppConfig::default(), Catalog::fallback(), test_paths());
+        assert!(matches!(
+            state.build_launch_spec_detailed(""),
+            Err(LaunchSpecError::Workspace(_))
+        ));
+        state.remote_agent = true;
+        state.remote_project = "--invalid".to_string();
+        assert!(matches!(
+            state.build_launch_spec_detailed(""),
+            Err(LaunchSpecError::RemoteProject(_))
+        ));
+    }
+
+    #[test]
+    fn test_active_tab_navigation_and_maintenance_state() {
+        assert_eq!(ActiveTab::Launch.next(), ActiveTab::Plugins);
+        assert_eq!(ActiveTab::Plugins.next(), ActiveTab::Maintenance);
+        assert_eq!(ActiveTab::Maintenance.next(), ActiveTab::Launch);
+        assert_eq!(ActiveTab::Launch.prev(), ActiveTab::Maintenance);
+        assert_eq!(ActiveTab::Maintenance.prev(), ActiveTab::Plugins);
+        assert_eq!(ActiveTab::Plugins.prev(), ActiveTab::Launch);
+        assert_eq!(ActiveTab::from_tab_index(0), ActiveTab::Launch);
+        assert_eq!(ActiveTab::from_tab_index(1), ActiveTab::Plugins);
+        assert_eq!(ActiveTab::from_tab_index(2), ActiveTab::Maintenance);
+        assert_eq!(ActiveTab::from_tab_index(99), ActiveTab::Launch);
+
+        let mut state = AppState::new(AppConfig::default(), Catalog::fallback(), test_paths());
+        state.active_tab = ActiveTab::Maintenance;
+        assert_eq!(state.format_persistent_status(), "管理: 準備完了");
+
+        state.maintenance_busy = true;
+        state.maintenance_running_op = Some(MaintenanceOpKind::CliUpdate);
+        assert!(state.is_any_operation_busy());
+        assert_eq!(
+            state.format_persistent_status(),
+            "管理: Antigravity CLI のアップデートを実行中..."
+        );
+
+        state.apply_maintenance_result(MaintenanceOpResult {
+            op: MaintenanceOpKind::CliUpdate,
+            success: true,
+            exit_code: Some(0),
+            summary: "ok".to_string(),
+            raw_output: "updated".to_string(),
+        });
+        assert!(!state.maintenance_busy);
+        assert!(state.maintenance_running_op.is_none());
+        assert!(state.maintenance_output_text.contains("[成功]"));
+
+        state.clear_maintenance_output();
+        assert_eq!(
+            state.maintenance_output_text,
+            DEFAULT_MAINTENANCE_OUTPUT_TEXT
+        );
+        assert!(state.last_maintenance_result.is_none());
+    }
+
+    #[test]
+    fn test_remote_agent_and_launch_targets_preview_and_spec() {
+        let mut state = AppState::new(AppConfig::default(), Catalog::fallback(), test_paths());
+        assert!(state.requires_local_workspace());
+        assert_eq!(state.build_preview_text_and_tone("").1, QuotaTone::Warning);
+
+        // リモートエージェント時はワークスペース未入力でも通常トーンでプレビュー生成
+        state.remote_agent = true;
+        state.remote_project = "cloud-proj".to_string();
+        state.sandbox = true;
+        state.dangerously_skip_permissions = true;
+        state.remote_control = true;
+        assert!(!state.requires_local_workspace());
+        let (preview, tone) = state.build_preview_text_and_tone("");
+        assert_eq!(tone, QuotaTone::Normal);
+        assert!(preview.contains("--remote-agent --project cloud-proj"));
+        assert!(!preview.contains("--sandbox"));
+        assert!(!preview.contains("--dangerously-skip-permissions"));
+        assert!(!preview.contains("--remote-control"));
+
+        // Agent View + リモートエージェント
+        state.launch_target = LaunchTarget::AgentView;
+        assert_eq!(state.build_preview_text(""), "agy agentview --remote-agent");
+
+        // Agent View（ローカル）
+        state.remote_agent = false;
+        assert!(!state.requires_local_workspace());
+        assert_eq!(state.build_preview_text(""), "agy agentview");
+
+        // Web UI (--hub) ローカル
+        state.launch_target = LaunchTarget::WebHub;
+        assert!(state.requires_local_workspace());
+        let hub_cmd = state
+            .build_copy_command("C:\\Antigravity")
+            .expect("hub cmd");
+        assert!(hub_cmd.starts_with("agy --hub --model "));
     }
 }

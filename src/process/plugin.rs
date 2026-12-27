@@ -8,8 +8,8 @@ use crate::plugin::validate::build_plugin_cli_args;
 use crate::plugin::{PluginInfo, PluginOpKind, PluginOpResult};
 
 use super::{
-    AtomicFlagGuard, CommandOutput, find_executable, post_app_message, run_command_capture_exit,
-    run_command_with_timeout, truncate_first_line,
+    AtomicFlagGuard, combine_raw_output, find_executable, post_app_message,
+    run_command_capture_exit, run_command_with_timeout, truncate_first_line,
 };
 
 pub const PLUGIN_LIST_TIMEOUT_MS: u64 = 15_000;
@@ -44,29 +44,19 @@ pub fn spawn_plugin_list_fetch(hwnd: HWND) -> bool {
         return false;
     };
 
-    std::thread::spawn(move || {
-        let _flag_guard = flag_guard;
-        let res = catch_unwind(AssertUnwindSafe(fetch_plugin_list_sync)).unwrap_or_else(|_| {
-            Err("プラグイン一覧取得中に内部エラーが発生しました。".to_string())
-        });
-        if let Ok(mut guard) = LATEST_PLUGIN_LIST_RESULT.lock() {
-            *guard = Some(res);
-        }
-        drop(_flag_guard);
-        post_app_message(hwnd, WM_APP_PLUGIN_LIST_UPDATED, 0);
-    });
-    true
-}
-
-fn combine_raw_output(out: &CommandOutput) -> String {
-    let mut parts = Vec::new();
-    if !out.stdout.trim().is_empty() {
-        parts.push(out.stdout.trim().to_string());
-    }
-    if !out.stderr.trim().is_empty() {
-        parts.push(out.stderr.trim().to_string());
-    }
-    parts.join("\r\n")
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _flag_guard = flag_guard;
+            let res = catch_unwind(AssertUnwindSafe(fetch_plugin_list_sync)).unwrap_or_else(|_| {
+                Err("プラグイン一覧取得中に内部エラーが発生しました。".to_string())
+            });
+            if let Ok(mut guard) = LATEST_PLUGIN_LIST_RESULT.lock() {
+                *guard = Some(res);
+            }
+            drop(_flag_guard);
+            post_app_message(hwnd, WM_APP_PLUGIN_LIST_UPDATED, 0);
+        })
+        .is_ok()
 }
 
 fn execute_plugin_op_sync(op: PluginOpKind, target: &str) -> PluginOpResult {
@@ -198,25 +188,26 @@ pub fn spawn_plugin_operation(hwnd: HWND, op: PluginOpKind, target: String) -> b
         return false;
     };
 
-    std::thread::spawn(move || {
-        let _flag_guard = flag_guard;
-        let result = catch_unwind(AssertUnwindSafe(|| execute_plugin_op_sync(op, &target)))
-            .unwrap_or_else(|_| {
-                let msg = format!("{}中に内部エラーが発生しました。", op.label_ja());
-                PluginOpResult {
-                    op,
-                    target,
-                    success: false,
-                    summary: msg.clone(),
-                    validate_report: None,
-                    raw_output: msg,
-                }
-            });
-        if let Ok(mut guard) = LATEST_PLUGIN_OP_RESULT.lock() {
-            *guard = Some(result);
-        }
-        drop(_flag_guard);
-        post_app_message(hwnd, WM_APP_PLUGIN_OP_DONE, 0);
-    });
-    true
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _flag_guard = flag_guard;
+            let result = catch_unwind(AssertUnwindSafe(|| execute_plugin_op_sync(op, &target)))
+                .unwrap_or_else(|_| {
+                    let msg = format!("{}中に内部エラーが発生しました。", op.label_ja());
+                    PluginOpResult {
+                        op,
+                        target,
+                        success: false,
+                        summary: msg.clone(),
+                        validate_report: None,
+                        raw_output: msg,
+                    }
+                });
+            if let Ok(mut guard) = LATEST_PLUGIN_OP_RESULT.lock() {
+                *guard = Some(result);
+            }
+            drop(_flag_guard);
+            post_app_message(hwnd, WM_APP_PLUGIN_OP_DONE, 0);
+        })
+        .is_ok()
 }

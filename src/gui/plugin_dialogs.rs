@@ -509,7 +509,7 @@ pub(crate) fn show_validate_result_dialog(parent: HWND, plugin_label: &str, repo
             let edit = ctx.create_child(
                 0,
                 "EDIT",
-                &body,
+                "",
                 WS_TABSTOP
                     | WS_VSCROLL
                     | WS_HSCROLL
@@ -522,6 +522,9 @@ pub(crate) fn show_validate_result_dialog(parent: HWND, plugin_label: &str, repo
             );
             unsafe {
                 SendMessageW(edit, EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
+            }
+            set_window_text(edit, &body);
+            unsafe {
                 SendMessageW(edit, EM_SETSEL, 0, 0);
             }
 

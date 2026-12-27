@@ -9,6 +9,9 @@ use agy_launcher_lib::command::{
     build_agy_args, build_pwsh_script, build_wt_args, encode_utf16le_base64,
 };
 use agy_launcher_lib::config::{AppConfig, DataPaths, atomic_write_file, load_config};
+use agy_launcher_lib::maintenance::{
+    MaintenanceOpKind, MaintenanceOpResult, strip_ansi_and_normalize_newlines,
+};
 use agy_launcher_lib::plugin::json::{parse_plugin_list_json, parse_plugin_validate_json};
 use agy_launcher_lib::plugin::validate::build_plugin_cli_args;
 use agy_launcher_lib::plugin::{PluginListState, PluginOpKind};
@@ -219,6 +222,127 @@ fn test_end_to_end_plugin_parsing_validation_state_and_capture_exit() {
     assert!(!out.success);
     assert!(out.stdout.contains("plugin_stdout"));
     assert!(out.stderr.contains("plugin_stderr"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_end_to_end_maintenance_tab_state_commands_and_output_formatting() {
+    let dir = make_temp_dir("maintenance_e2e");
+    let config_path = dir.join("agy-launcher.ini");
+    let cache_path = dir.join("agy-models.cache");
+    let paths = DataPaths {
+        config_path,
+        cache_path: cache_path.clone(),
+        using_fallback_dir: false,
+    };
+
+    let mut state = AppState::new(
+        AppConfig::default(),
+        load_catalog_from_cache(&cache_path),
+        paths,
+    );
+
+    // 3タブ循環（順方向・逆方向）
+    assert_eq!(state.active_tab, ActiveTab::Launch);
+    assert_eq!(state.active_tab.next(), ActiveTab::Plugins);
+    assert_eq!(state.active_tab.next().next(), ActiveTab::Maintenance);
+    assert_eq!(state.active_tab.prev(), ActiveTab::Maintenance);
+
+    // 管理タブへ切替・実行中状態・結果反映・クリア
+    state.active_tab = ActiveTab::Maintenance;
+    assert_eq!(state.format_persistent_status(), "管理: 準備完了");
+
+    let ops = [
+        (MaintenanceOpKind::CliUpdate, "agy update", true),
+        (MaintenanceOpKind::ServerStatus, "agy server status", false),
+        (MaintenanceOpKind::ServerStart, "agy server start", false),
+        (MaintenanceOpKind::ServerStop, "agy server stop", true),
+        (
+            MaintenanceOpKind::RemoteControlStatus,
+            "agy remote-control status",
+            false,
+        ),
+        (
+            MaintenanceOpKind::RemoteControlStart,
+            "agy remote-control start",
+            true,
+        ),
+        (
+            MaintenanceOpKind::RemoteControlStop,
+            "agy remote-control stop",
+            true,
+        ),
+        (
+            MaintenanceOpKind::ConversationsCleanDryRun,
+            "agy conversations clean --older-than 30d --keep-recent 10 --dry-run",
+            false,
+        ),
+        (
+            MaintenanceOpKind::ConversationsCleanExecute,
+            "agy conversations clean --older-than 30d --keep-recent 10 --yes",
+            true,
+        ),
+        (
+            MaintenanceOpKind::ConversationsCompactDryRun,
+            "agy conversations compact --dry-run",
+            false,
+        ),
+        (
+            MaintenanceOpKind::ConversationsCompactExecute,
+            "agy conversations compact --yes",
+            true,
+        ),
+        (
+            MaintenanceOpKind::ConversationsDeleteBackupsDryRun,
+            "agy conversations compact --delete-backups --dry-run",
+            false,
+        ),
+        (
+            MaintenanceOpKind::ConversationsDeleteBackupsExecute,
+            "agy conversations compact --delete-backups --yes",
+            true,
+        ),
+    ];
+
+    for (op, expected_cmd, needs_confirm) in ops {
+        assert_eq!(op.command_preview(), expected_cmd);
+        assert_eq!(op.requires_confirmation(), needs_confirm);
+        assert_eq!(op.confirm_prompt().is_some(), needs_confirm);
+    }
+
+    state.maintenance_busy = true;
+    state.maintenance_running_op = Some(MaintenanceOpKind::ConversationsCleanDryRun);
+    assert!(state.is_any_operation_busy());
+    assert!(
+        state
+            .format_persistent_status()
+            .contains("古い会話の削除（プレビュー）を実行中")
+    );
+
+    let res = MaintenanceOpResult {
+        op: MaintenanceOpKind::ConversationsCleanDryRun,
+        success: true,
+        exit_code: Some(0),
+        summary: "古い会話の削除（プレビュー）が完了しました".to_string(),
+        raw_output: "\x1b[36mWould delete 2 conversations (4.5 MB)\x1b[0m\nKept 10 recent.\n"
+            .to_string(),
+    };
+    state.apply_maintenance_result(res);
+    assert!(!state.is_any_operation_busy());
+    assert!(state.maintenance_output_text.contains("[成功]"));
+    assert!(
+        state
+            .maintenance_output_text
+            .contains("Would delete 2 conversations (4.5 MB)\r\nKept 10 recent.")
+    );
+    assert!(!state.maintenance_output_text.contains('\x1b'));
+
+    let clean_ansi = strip_ansi_and_normalize_newlines("\x1b[1;31mError\x1b[0m\r\ndetail\n");
+    assert_eq!(clean_ansi, "Error\r\ndetail");
+
+    state.clear_maintenance_output();
+    assert!(state.last_maintenance_result.is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -10,7 +10,34 @@ use super::theme::{
     ThemePalette, apply_control_theme, apply_window_dwm_attributes, create_ui_font, is_dark_mode,
     is_high_contrast,
 };
-use super::wndproc::{APP_STATE, get_theme_brushes_snapshot};
+use super::wndproc::{APP_STATE, WM_APP_FLUSH_PENDING_DIALOGS, get_paint_snapshot};
+
+pub(crate) fn is_main_window(hwnd: HWND) -> bool {
+    hwnd != 0
+        && APP_STATE.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|s| s.hwnd_main == hwnd))
+                .unwrap_or(false)
+        })
+}
+
+pub(crate) fn schedule_pending_dialog_flush(hwnd_main: HWND) {
+    if hwnd_main == 0 || unsafe { IsWindow(hwnd_main) } == 0 {
+        return;
+    }
+    let has_pending = APP_STATE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|s| s.has_pending_dialogs()))
+            .unwrap_or(false)
+    });
+    if has_pending {
+        unsafe {
+            PostMessageW(hwnd_main, WM_APP_FLUSH_PENDING_DIALOGS, 0, 0);
+        }
+    }
+}
 
 pub(crate) struct ModalOpenGuard;
 
@@ -109,19 +136,19 @@ pub(crate) fn handle_modal_theme_message(
     w_param: WPARAM,
     _l_param: LPARAM,
 ) -> Option<LRESULT> {
-    if is_high_contrast() {
+    let snap = get_paint_snapshot();
+    if snap.high_contrast {
         return None;
     }
-    let (dark_mode, bg_brush, surface_brush, readonly_brush) = get_theme_brushes_snapshot()?;
-    let palette = ThemePalette::for_mode(dark_mode);
+    let palette = ThemePalette::for_mode(snap.dark_mode);
     match msg {
         WM_ERASEBKGND => {
-            if bg_brush != 0 {
+            if snap.bg != 0 {
                 let hdc = w_param as HDC;
                 let mut rc = RECT::default();
                 unsafe {
                     if GetClientRect(hwnd, &raw mut rc) != 0 {
-                        FillRect(hdc, &raw const rc, bg_brush);
+                        FillRect(hdc, &raw const rc, snap.bg);
                         return Some(1);
                     }
                 }
@@ -133,47 +160,54 @@ pub(crate) fn handle_modal_theme_message(
             let ctrl = _l_param as HWND;
             let mut is_edit = false;
             if ctrl != 0 {
-                // EDIT (ES_READONLY) は WM_CTLCOLORSTATIC で来るため、背景を readonly_brush にする
+                // EDIT (ES_READONLY) は WM_CTLCOLORSTATIC で来るため、クラス名とスタイルで判定する
                 let style = unsafe { GetWindowLongPtrW(ctrl, -16) } as DWORD;
-                if (style & ES_READONLY) != 0 && (style & WS_BORDER) != 0 {
-                    is_edit = true;
+                if (style & ES_READONLY) != 0 {
+                    let mut cls = [0u16; 16];
+                    let len = unsafe { GetClassNameW(ctrl, cls.as_mut_ptr(), cls.len() as i32) };
+                    if len > 0 {
+                        let name = String::from_utf16_lossy(&cls[..(len as usize).min(cls.len())]);
+                        if name.eq_ignore_ascii_case("Edit") {
+                            is_edit = true;
+                        }
+                    }
                 }
             }
-            if is_edit && readonly_brush != 0 {
+            if is_edit && snap.readonly_bg != 0 {
                 unsafe {
                     SetTextColor(hdc, palette.text_color);
                     SetBkColor(hdc, palette.readonly_bg_color);
                 }
-                return Some(readonly_brush);
+                return Some(snap.readonly_bg);
             }
-            if bg_brush != 0 {
+            if snap.bg != 0 {
                 unsafe {
                     SetTextColor(hdc, palette.text_color);
                     SetBkColor(hdc, palette.bg_color);
                 }
-                return Some(bg_brush);
+                return Some(snap.bg);
             }
             None
         }
         WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
-            if surface_brush != 0 {
+            if snap.surface != 0 {
                 let hdc = w_param as HDC;
                 unsafe {
                     SetTextColor(hdc, palette.text_color);
                     SetBkColor(hdc, palette.surface_color);
                 }
-                return Some(surface_brush);
+                return Some(snap.surface);
             }
             None
         }
         WM_CTLCOLORBTN => {
-            if bg_brush != 0 {
+            if snap.bg != 0 {
                 let hdc = w_param as HDC;
                 unsafe {
                     SetTextColor(hdc, palette.text_color);
                     SetBkColor(hdc, palette.bg_color);
                 }
-                return Some(bg_brush);
+                return Some(snap.bg);
             }
             None
         }
@@ -332,7 +366,12 @@ where
             }
             continue;
         }
-        if msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE {
+        if msg.message == WM_KEYDOWN
+            && msg.wParam == VK_ESCAPE
+            && !is_key_down(VK_CONTROL)
+            && !is_key_down(VK_MENU)
+            && !is_key_down(VK_SHIFT)
+        {
             break;
         }
         if opts.multiline_tab_escape_hwnd != 0
@@ -403,7 +442,7 @@ where
             PostQuitMessage(code);
         }
     } else if parent != 0 {
-        super::plugin_actions::flush_pending_plugin_dialog(parent);
+        schedule_pending_dialog_flush(parent);
     }
 
     Some(result)

@@ -9,6 +9,7 @@ pub(crate) type HFONT = isize;
 pub(crate) type HICON = isize;
 pub(crate) type HCURSOR = isize;
 pub(crate) type HBRUSH = isize;
+pub(crate) type HPEN = isize;
 pub(crate) type HMENU = isize;
 pub(crate) type HDC = isize;
 pub(crate) type HMONITOR = isize;
@@ -266,6 +267,33 @@ pub(crate) struct NMLISTVIEW {
     pub ptAction: POINT,
     pub lParam: LPARAM,
 }
+
+#[repr(C)]
+pub(crate) struct NMITEMACTIVATE {
+    pub hdr: NMHDR,
+    pub iItem: i32,
+    pub iSubItem: i32,
+    pub uNewState: UINT,
+    pub uOldState: UINT,
+    pub uChanged: UINT,
+    pub ptAction: POINT,
+    pub lParam: LPARAM,
+    pub uKeyFlags: UINT,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct PAINTSTRUCT {
+    pub hdc: HDC,
+    pub fErase: BOOL,
+    pub rcPaint: RECT,
+    pub fRestore: BOOL,
+    pub fIncUpdate: BOOL,
+    pub rgbReserved: [u8; 32],
+}
+
+pub(crate) type SUBCLASSPROC =
+    unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM, usize, usize) -> LRESULT;
 
 #[repr(C)]
 pub(crate) struct NMCUSTOMDRAW {

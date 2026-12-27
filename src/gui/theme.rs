@@ -14,6 +14,8 @@ pub(crate) struct ThemePalette {
     pub tab_bg_color: DWORD,
     pub surface_color: DWORD,
     pub readonly_bg_color: DWORD,
+    pub border_color: DWORD,
+    pub accent_color: DWORD,
     pub text_color: DWORD,
     pub muted_text_color: DWORD,
     pub warn_text: DWORD,
@@ -32,6 +34,8 @@ impl ThemePalette {
                 tab_bg_color: rgb(38, 38, 38),
                 surface_color: rgb(43, 43, 43),
                 readonly_bg_color: rgb(36, 36, 36),
+                border_color: rgb(68, 68, 68),
+                accent_color: rgb(96, 165, 250),
                 text_color: rgb(240, 240, 240),
                 muted_text_color: rgb(156, 163, 175),
                 warn_text: rgb(255, 214, 128),
@@ -47,6 +51,8 @@ impl ThemePalette {
                 tab_bg_color: rgb(255, 255, 255),
                 surface_color: rgb(255, 255, 255),
                 readonly_bg_color: rgb(248, 249, 251),
+                border_color: rgb(200, 200, 200),
+                accent_color: rgb(0, 103, 192),
                 text_color: rgb(24, 24, 24),
                 muted_text_color: rgb(100, 108, 120),
                 warn_text: rgb(140, 70, 0),
@@ -60,8 +66,9 @@ impl ThemePalette {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QuotaTone {
+    #[default]
     Normal,
     Warning,
     Danger,
@@ -270,14 +277,15 @@ impl AppIcons {
     }
 }
 
-pub(crate) fn extract_app_icons() -> AppIcons {
+pub(crate) fn extract_app_icons_for_dpi(dpi: u32) -> AppIcons {
+    let safe_dpi = if dpi == 0 { 96 } else { dpi };
     unsafe {
         let hinst = GetModuleHandleW(null_mut());
         let icon_res_id = std::ptr::without_provenance::<u16>(1);
-        let big_w = GetSystemMetrics(SM_CXICON).max(32);
-        let big_h = GetSystemMetrics(SM_CYICON).max(32);
-        let sm_w = GetSystemMetrics(SM_CXSMICON).max(16);
-        let sm_h = GetSystemMetrics(SM_CYSMICON).max(16);
+        let big_w = GetSystemMetricsForDpi(SM_CXICON, safe_dpi).max(32);
+        let big_h = GetSystemMetricsForDpi(SM_CYICON, safe_dpi).max(32);
+        let sm_w = GetSystemMetricsForDpi(SM_CXSMICON, safe_dpi).max(16);
+        let sm_h = GetSystemMetricsForDpi(SM_CYSMICON, safe_dpi).max(16);
         let large = LoadImageW(
             hinst,
             icon_res_id,

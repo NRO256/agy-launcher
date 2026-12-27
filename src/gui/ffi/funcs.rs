@@ -24,7 +24,10 @@ unsafe extern "system" {
     pub(crate) fn UpdateWindow(hwnd: HWND) -> BOOL;
     pub(crate) fn DestroyWindow(hwnd: HWND) -> BOOL;
     pub(crate) fn EnableWindow(hwnd: HWND, bEnable: BOOL) -> BOOL;
+    pub(crate) fn IsWindowEnabled(hwnd: HWND) -> BOOL;
     pub(crate) fn IsWindow(hwnd: HWND) -> BOOL;
+    pub(crate) fn GetLastActivePopup(hWnd: HWND) -> HWND;
+    pub(crate) fn GetClassNameW(hWnd: HWND, lpClassName: *mut u16, nMaxCount: i32) -> i32;
     pub(crate) fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
     pub(crate) fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
     pub(crate) fn CreateMenu() -> HMENU;
@@ -134,7 +137,9 @@ unsafe extern "system" {
         cy: i32,
         fuLoad: UINT,
     ) -> HANDLE;
-    pub(crate) fn GetSystemMetrics(nIndex: i32) -> i32;
+    pub(crate) fn GetSystemMetricsForDpi(nIndex: i32, dpi: UINT) -> i32;
+    pub(crate) fn BeginPaint(hWnd: HWND, lpPaint: *mut PAINTSTRUCT) -> HDC;
+    pub(crate) fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) -> BOOL;
     pub(crate) fn DestroyIcon(hIcon: HICON) -> BOOL;
     pub(crate) fn GetSysColorBrush(nIndex: i32) -> HBRUSH;
     pub(crate) fn GetDC(hWnd: HWND) -> HDC;
@@ -168,6 +173,7 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     pub(crate) fn SetDefaultDllDirectories(DirectoryFlags: DWORD) -> BOOL;
+    pub(crate) fn GetSystemDirectoryW(lpBuffer: *mut u16, uSize: UINT) -> UINT;
     pub(crate) fn GetFileAttributesW(lpFileName: *const u16) -> DWORD;
     pub(crate) fn MultiByteToWideChar(
         CodePage: UINT,
@@ -248,6 +254,11 @@ unsafe extern "system" {
         dwFlags: DWORD,
     ) -> i32;
     pub(crate) fn CreateSolidBrush(color: DWORD) -> HBRUSH;
+    pub(crate) fn CreatePen(iStyle: i32, cWidth: i32, color: DWORD) -> HPEN;
+    pub(crate) fn SelectObject(hdc: HDC, h: HANDLE) -> HANDLE;
+    pub(crate) fn MoveToEx(hdc: HDC, x: i32, y: i32, lppt: *mut POINT) -> BOOL;
+    pub(crate) fn LineTo(hdc: HDC, x: i32, y: i32) -> BOOL;
+    pub(crate) fn Rectangle(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> BOOL;
     pub(crate) fn SetTextColor(hdc: HDC, color: DWORD) -> DWORD;
     pub(crate) fn SetBkColor(hdc: HDC, color: DWORD) -> DWORD;
     pub(crate) fn SetBkMode(hdc: HDC, mode: i32) -> i32;
@@ -257,6 +268,23 @@ unsafe extern "system" {
 #[link(name = "comctl32")]
 unsafe extern "system" {
     pub(crate) fn InitCommonControlsEx(picce: *const INITCOMMONCONTROLSEX) -> BOOL;
+    pub(crate) fn SetWindowSubclass(
+        hWnd: HWND,
+        pfnSubclass: SUBCLASSPROC,
+        uIdSubclass: usize,
+        dwRefData: usize,
+    ) -> BOOL;
+    pub(crate) fn DefSubclassProc(
+        hWnd: HWND,
+        uMsg: UINT,
+        wParam: WPARAM,
+        lParam: LPARAM,
+    ) -> LRESULT;
+    pub(crate) fn RemoveWindowSubclass(
+        hWnd: HWND,
+        pfnSubclass: SUBCLASSPROC,
+        uIdSubclass: usize,
+    ) -> BOOL;
 }
 
 #[link(name = "ole32")]

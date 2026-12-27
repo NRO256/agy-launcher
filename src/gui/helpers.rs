@@ -6,6 +6,19 @@ use std::time::Duration;
 use crate::command::resolve_workspace_path_input;
 
 use super::ffi::*;
+use super::modal::{ModalOpenGuard, is_main_window, schedule_pending_dialog_flush};
+
+fn acquire_main_modal_guard(hwnd: HWND) -> Option<ModalOpenGuard> {
+    if is_main_window(hwnd) {
+        ModalOpenGuard::acquire()
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_allowed_external_url(url: &str) -> bool {
+    url.starts_with("https://")
+}
 
 pub(crate) fn to_wide<S: AsRef<OsStr>>(s: S) -> Vec<u16> {
     s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
@@ -84,14 +97,27 @@ pub(crate) fn set_window_text(hwnd: HWND, text: &str) {
 }
 
 pub(crate) fn show_error_dialog(hwnd: HWND, title: &str, msg: &str) {
+    let guard = acquire_main_modal_guard(hwnd);
     let t = to_wide(title);
     let m = to_wide(msg);
     unsafe {
         MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR);
     }
+    if let Some(g) = guard {
+        drop(g);
+        schedule_pending_dialog_flush(hwnd);
+    }
 }
 
 pub(crate) fn open_external_url(hwnd: HWND, title: &str, url: &str) {
+    if !is_allowed_external_url(url) {
+        show_error_dialog(
+            hwnd,
+            title,
+            &format!("許可されていない URL スキームのため開けませんでした:\n{url}"),
+        );
+        return;
+    }
     let verb = to_wide("open");
     let target = to_wide(url);
     let res = unsafe {
@@ -114,6 +140,7 @@ pub(crate) fn open_external_url(hwnd: HWND, title: &str, url: &str) {
 }
 
 pub(crate) fn ask_confirm_default_no(hwnd: HWND, title: &str, msg: &str) -> bool {
+    let guard = acquire_main_modal_guard(hwnd);
     let t = to_wide(title);
     let m = to_wide(msg);
     let res = unsafe {
@@ -124,6 +151,10 @@ pub(crate) fn ask_confirm_default_no(hwnd: HWND, title: &str, msg: &str) -> bool
             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
         )
     };
+    if let Some(g) = guard {
+        drop(g);
+        schedule_pending_dialog_flush(hwnd);
+    }
     res == IDYES
 }
 
@@ -311,6 +342,20 @@ pub(crate) fn pick_folder_dialog_with_title(
     dialog_title: &str,
     initial_dir: Option<&str>,
 ) -> Result<Option<String>, String> {
+    let guard = acquire_main_modal_guard(hwnd_owner);
+    let result = pick_folder_dialog_inner(hwnd_owner, dialog_title, initial_dir);
+    if let Some(g) = guard {
+        drop(g);
+        schedule_pending_dialog_flush(hwnd_owner);
+    }
+    result
+}
+
+fn pick_folder_dialog_inner(
+    hwnd_owner: HWND,
+    dialog_title: &str,
+    initial_dir: Option<&str>,
+) -> Result<Option<String>, String> {
     let hr_init = unsafe { CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED) };
     let need_uninit = if hr_init >= 0 {
         true
@@ -393,5 +438,22 @@ pub(crate) fn pick_folder_dialog_with_title(
         let path = from_wide_ptr(path_ptr);
         CoTaskMemFree(path_ptr.cast());
         Ok(Some(path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_allowed_external_url;
+
+    #[test]
+    fn test_is_allowed_external_url() {
+        assert!(is_allowed_external_url("https://nro256.github.io/portal/"));
+        assert!(is_allowed_external_url(
+            "https://github.com/NRO256/agy-launcher/releases"
+        ));
+        assert!(!is_allowed_external_url("http://example.com"));
+        assert!(!is_allowed_external_url("file:///C:/Windows/win.ini"));
+        assert!(!is_allowed_external_url("javascript:alert(1)"));
+        assert!(!is_allowed_external_url(""));
     }
 }

@@ -11,25 +11,34 @@ use crate::command::{
 };
 use crate::config::atomic_write_file;
 use crate::gui::ffi::{
-    CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, CloseHandle, CreateMutexW, DWORD, ERROR_ALREADY_EXISTS,
-    GetLastError, HANDLE, HWND, ReleaseMutex, WAIT_ABANDONED, WAIT_OBJECT_0, WaitForSingleObject,
+    CREATE_NEW_CONSOLE, CloseHandle, CreateMutexW, DWORD, ERROR_ALREADY_EXISTS, GetLastError,
+    HANDLE, HWND, ReleaseMutex, WAIT_ABANDONED, WAIT_OBJECT_0, WaitForSingleObject,
 };
 use crate::gui::helpers::to_wide;
 use crate::quota::{QuotaReport, parse_usage_json};
 
 use super::{
-    AtomicFlagGuard, PIPE_READ_CAP_BYTES, current_unix_secs, decode_console_bytes, find_executable,
-    post_app_message, read_capped, run_command_with_timeout, truncate_first_line,
+    AtomicFlagGuard, current_unix_secs, find_executable, post_app_message,
+    run_command_capture_exit_with_options, run_command_with_timeout, truncate_first_line,
 };
 
 pub const REFRESH_TIMEOUT_MS: u64 = 45_000;
+pub const REFRESH_WATCH_TIMEOUT_MS: u64 = REFRESH_TIMEOUT_MS * 2 + 30_000;
 pub const QUOTA_TIMEOUT_MS: u64 = 20_000;
 pub const WM_APP_CATALOG_UPDATED: u32 = crate::gui::ffi::WM_APP + 1;
 pub const WM_APP_QUOTA_UPDATED: u32 = crate::gui::ffi::WM_APP + 2;
 
+static REFRESH_WATCHING: AtomicBool = AtomicBool::new(false);
 static QUOTA_FETCHING: AtomicBool = AtomicBool::new(false);
 static LATEST_QUOTA_RESULT: Mutex<Option<Result<QuotaReport, String>>> = Mutex::new(None);
 static LATEST_REFRESH_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshSpawnResult {
+    Started,
+    AlreadyRunning,
+    Failed(String),
+}
 
 struct OwnedMutexGuard {
     handle: HANDLE,
@@ -124,53 +133,56 @@ fn set_latest_refresh_error(err: Option<String>) {
     }
 }
 
-pub fn spawn_refresh_cache_and_watch(hwnd: HWND) {
+pub fn spawn_refresh_cache_and_watch(hwnd: HWND) -> RefreshSpawnResult {
+    let Some(flag_guard) = AtomicFlagGuard::acquire(&REFRESH_WATCHING) else {
+        return RefreshSpawnResult::AlreadyRunning;
+    };
     set_latest_refresh_error(None);
     let Ok(exe_path) = std::env::current_exe() else {
-        set_latest_refresh_error(Some("実行ファイルのパス取得に失敗しました".to_string()));
-        post_app_message(hwnd, WM_APP_CATALOG_UPDATED, 0);
-        return;
-    };
-    let mut child = match Command::new(&exe_path)
-        .arg("--refresh-cache")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            set_latest_refresh_error(Some(truncate_first_line(&e.to_string(), 120)));
-            post_app_message(hwnd, WM_APP_CATALOG_UPDATED, 0);
-            return;
-        }
+        return RefreshSpawnResult::Failed("実行ファイルのパス取得に失敗しました".to_string());
     };
 
-    std::thread::spawn(move || {
-        let success = catch_unwind(AssertUnwindSafe(|| {
-            let err_buf = child
-                .stderr
-                .take()
-                .map(|s| read_capped(s, PIPE_READ_CAP_BYTES))
-                .unwrap_or_default();
-            let ok = child.wait().is_ok_and(|st| st.success());
-            if !ok {
-                let msg = truncate_first_line(&decode_console_bytes(&err_buf), 120);
-                set_latest_refresh_error(if msg.is_empty() { None } else { Some(msg) });
-            } else {
-                set_latest_refresh_error(None);
-            }
-            ok
-        }))
+    match std::thread::Builder::new().spawn(move || {
+        let _flag_guard = flag_guard;
+        let success = catch_unwind(AssertUnwindSafe(
+            || match run_command_capture_exit_with_options(
+                &exe_path,
+                &["--refresh-cache"],
+                REFRESH_WATCH_TIMEOUT_MS,
+                true,
+            ) {
+                Ok(out) if out.success => {
+                    set_latest_refresh_error(None);
+                    true
+                }
+                Ok(out) => {
+                    let src = if !out.stderr.trim().is_empty() {
+                        &out.stderr
+                    } else {
+                        &out.stdout
+                    };
+                    let msg = truncate_first_line(src, 120);
+                    set_latest_refresh_error(if msg.is_empty() { None } else { Some(msg) });
+                    false
+                }
+                Err(err) => {
+                    set_latest_refresh_error(Some(truncate_first_line(&err, 120)));
+                    false
+                }
+            },
+        ))
         .unwrap_or_else(|_| {
             set_latest_refresh_error(Some(
                 "更新ワーカー監視中に内部エラーが発生しました".to_string(),
             ));
             false
         });
+        drop(_flag_guard);
         post_app_message(hwnd, WM_APP_CATALOG_UPDATED, usize::from(success));
-    });
+    }) {
+        Ok(_) => RefreshSpawnResult::Started,
+        Err(e) => RefreshSpawnResult::Failed(truncate_first_line(&e.to_string(), 120)),
+    }
 }
 
 pub fn launch_terminal(spec: &LaunchSpec) -> Result<(), String> {
@@ -182,18 +194,39 @@ pub fn launch_terminal(spec: &LaunchSpec) -> Result<(), String> {
         .ok_or_else(|| "pwsh.exe / powershell.exe が見つかりません。".to_string())?;
 
     let agy_args = build_agy_args(spec)?;
-    let has_semicolon = spec.workspace.contains(';');
+    let has_valid_ws = !spec.workspace.trim().is_empty() && Path::new(&spec.workspace).is_dir();
+    let launch_dir = if has_valid_ws {
+        spec.workspace.clone()
+    } else {
+        std::env::var("USERPROFILE")
+            .ok()
+            .filter(|p| Path::new(p).is_dir())
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "C:\\".to_string())
+    };
+    let use_wt_dir_flag = has_valid_ws
+        && !launch_dir.contains(';')
+        && !launch_dir.ends_with('\\')
+        && !launch_dir.ends_with('/');
 
     let agy_str = agy_exe.to_string_lossy();
-    let script = build_pwsh_script(&agy_str, &agy_args, Some(spec.workspace.as_str()));
+    let script = build_pwsh_script(
+        &agy_str,
+        &agy_args,
+        has_valid_ws.then_some(spec.workspace.as_str()),
+    );
     let encoded_cmd = encode_utf16le_base64(&script);
 
     if let Some(wt_exe) = find_executable("wt.exe") {
         let shell_str = shell_exe.to_string_lossy();
-        let wt_args = build_wt_args(&spec.workspace, &shell_str, &encoded_cmd, !has_semicolon);
+        let wt_args = build_wt_args(&launch_dir, &shell_str, &encoded_cmd, use_wt_dir_flag);
         Command::new(&wt_exe)
             .args(&wt_args)
-            .current_dir(&spec.workspace)
+            .current_dir(&launch_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -205,7 +238,7 @@ pub fn launch_terminal(spec: &LaunchSpec) -> Result<(), String> {
     // wt.exe 不在時のフォールバック: PowerShell コンソール直接起動
     Command::new(&shell_exe)
         .args(["-NoLogo", "-NoProfile", "-EncodedCommand", &encoded_cmd])
-        .current_dir(&spec.workspace)
+        .current_dir(&launch_dir)
         .creation_flags(CREATE_NEW_CONSOLE)
         .spawn()
         .map_err(|e| format!("ターミナルの起動に失敗しました: {e}"))?;
@@ -220,22 +253,27 @@ pub fn take_latest_quota_result() -> Option<Result<QuotaReport, String>> {
         .and_then(|mut guard| guard.take())
 }
 
+pub fn is_quota_fetching() -> bool {
+    QUOTA_FETCHING.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub fn spawn_quota_fetch_and_watch(hwnd: HWND) -> bool {
     let Some(flag_guard) = AtomicFlagGuard::acquire(&QUOTA_FETCHING) else {
         return false;
     };
 
-    std::thread::spawn(move || {
-        let _flag_guard = flag_guard;
-        let res = catch_unwind(AssertUnwindSafe(fetch_quota_sync))
-            .unwrap_or_else(|_| Err("残量取得中に内部エラーが発生しました。".to_string()));
-        if let Ok(mut guard) = LATEST_QUOTA_RESULT.lock() {
-            *guard = Some(res);
-        }
-        drop(_flag_guard);
-        post_app_message(hwnd, WM_APP_QUOTA_UPDATED, 0);
-    });
-    true
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _flag_guard = flag_guard;
+            let res = catch_unwind(AssertUnwindSafe(fetch_quota_sync))
+                .unwrap_or_else(|_| Err("残量取得中に内部エラーが発生しました。".to_string()));
+            if let Ok(mut guard) = LATEST_QUOTA_RESULT.lock() {
+                *guard = Some(res);
+            }
+            drop(_flag_guard);
+            post_app_message(hwnd, WM_APP_QUOTA_UPDATED, 0);
+        })
+        .is_ok()
 }
 
 fn should_fallback_to_prompt_usage(err: &str) -> bool {

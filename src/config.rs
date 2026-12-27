@@ -1,8 +1,9 @@
 use std::fmt::Write;
-use std::io::Read;
+use std::io::{Read, Write as IoWrite};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use crate::command::validate_workspace_str;
 use crate::gui::ffi::{
@@ -22,6 +23,10 @@ pub struct AppConfig {
     pub last_model: String,
     pub last_effort: String,
     pub last_mode: String,
+    pub launch_target: String,
+    pub remote_agent: bool,
+    pub remote_project: String,
+    pub remote_control: bool,
     pub continue_session: bool,
     pub sandbox: bool,
     pub win_x: Option<i32>,
@@ -167,6 +172,22 @@ pub fn serialize_ini(cfg: &AppConfig) -> String {
     let _ = writeln!(out, "last_model={}", escape_ini_value(&cfg.last_model));
     let _ = writeln!(out, "last_effort={}", escape_ini_value(&cfg.last_effort));
     let _ = writeln!(out, "last_mode={}", escape_ini_value(&cfg.last_mode));
+    if !cfg.launch_target.is_empty() {
+        let _ = writeln!(
+            out,
+            "launch_target={}",
+            escape_ini_value(&cfg.launch_target)
+        );
+    }
+    let _ = writeln!(out, "remote_agent={}", cfg.remote_agent);
+    if !cfg.remote_project.is_empty() {
+        let _ = writeln!(
+            out,
+            "remote_project={}",
+            escape_ini_value(&cfg.remote_project)
+        );
+    }
+    let _ = writeln!(out, "remote_control={}", cfg.remote_control);
     let _ = writeln!(out, "continue_session={}", cfg.continue_session);
     let _ = writeln!(out, "sandbox={}", cfg.sandbox);
     if let (Some(x), Some(y), Some(w), Some(h)) = (cfg.win_x, cfg.win_y, cfg.win_w, cfg.win_h) {
@@ -207,6 +228,10 @@ pub fn deserialize_ini(content: &str) -> AppConfig {
             "last_model" => cfg.last_model = val,
             "last_effort" => cfg.last_effort = val,
             "last_mode" => cfg.last_mode = val,
+            "launch_target" => cfg.launch_target = val,
+            "remote_agent" => cfg.remote_agent = val.trim().eq_ignore_ascii_case("true"),
+            "remote_project" => cfg.remote_project = val,
+            "remote_control" => cfg.remote_control = val.trim().eq_ignore_ascii_case("true"),
             "continue_session" => cfg.continue_session = val.trim().eq_ignore_ascii_case("true"),
             "sandbox" => cfg.sandbox = val.trim().eq_ignore_ascii_case("true"),
             "win_x" => cfg.win_x = val.trim().parse::<i32>().ok(),
@@ -293,24 +318,50 @@ pub fn atomic_write_file(target: &Path, content: &str) -> Result<(), String> {
         .unwrap_or("data");
     let tmp_path = target.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
 
-    std::fs::write(&tmp_path, content.as_bytes())
-        .map_err(|e| format!("一時ファイル書込失敗 ({}): {e}", tmp_path.display()))?;
+    let write_res: std::io::Result<()> = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "一時ファイル書込失敗 ({}): {e}",
+            tmp_path.display()
+        ));
+    }
 
     let src_w = to_wide(tmp_path.as_os_str());
     let dst_w = to_wide(target.as_os_str());
-    let ok = unsafe {
-        MoveFileExW(
-            src_w.as_ptr(),
-            dst_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
+    let mut last_err = None;
+    for retry_delay_ms in [Some(25u64), Some(50), Some(100), None] {
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
         let err = std::io::Error::last_os_error();
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("ファイル置換失敗 ({}): {err}", target.display()));
+        let retryable = matches!(err.raw_os_error(), Some(5 | 32 | 33));
+        last_err = Some(err);
+        if retryable && let Some(delay_ms) = retry_delay_ms {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            continue;
+        }
+        break;
     }
-    Ok(())
+
+    let _ = std::fs::remove_file(&tmp_path);
+    let err = last_err.unwrap_or_else(|| std::io::Error::other("unknown error"));
+    Err(format!("ファイル置換失敗 ({}): {err}", target.display()))
 }
 
 #[cfg(test)]
@@ -341,6 +392,10 @@ mod tests {
             last_model: "Gemini 4 Hydrogen".to_string(),
             last_effort: "XHigh".to_string(),
             last_mode: "accept-edits".to_string(),
+            launch_target: "hub".to_string(),
+            remote_agent: true,
+            remote_project: "proj-alpha".to_string(),
+            remote_control: true,
             continue_session: true,
             sandbox: true,
             win_x: Some(120),
@@ -386,6 +441,50 @@ mod tests {
         assert!(!paths.using_fallback_dir);
         assert_eq!(paths.config_path, dir.join("agy-launcher.ini"));
         assert_eq!(paths.cache_path, dir.join("agy-models.cache"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_atomic_write_file_replaces_and_leaves_no_tmp() {
+        let dir =
+            std::env::temp_dir().join(format!("agy_launcher_atomic_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let target = dir.join("config.ini");
+
+        atomic_write_file(&target, "first=1\n").expect("first write");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read1"),
+            "first=1\n"
+        );
+
+        atomic_write_file(&target, "second=2\n").expect("second write");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read2"),
+            "second=2\n"
+        );
+
+        let leftover_tmp: Vec<_> = std::fs::read_dir(&dir)
+            .expect("readdir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmp.is_empty(), "no .tmp should remain");
+
+        // 置換先がディレクトリの場合は失敗し、一時ファイルも残らないこと
+        let dir_as_target = dir.join("existing_dir");
+        std::fs::create_dir_all(&dir_as_target).expect("create dir target");
+        assert!(atomic_write_file(&dir_as_target, "fail").is_err());
+        let leftover_after_err: Vec<_> = std::fs::read_dir(&dir)
+            .expect("readdir after err")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_after_err.is_empty(),
+            "no .tmp should remain after failure"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -204,12 +204,16 @@ mod tests {
         let launch_labels = [
             "ワークスペース(&W):",
             "参照(&B)...",
+            "起動方法(&K):",
+            "リモートエージェントで起動(&G)（--remote-agent）",
+            "リモートプロジェクト(&J):",
             "モデル(&M):",
             "更新(&R)",
             "残量(&Q):",
             "推論の深さ(&E):",
             "実行モード(&P):",
             "直近の会話を再開する(&U)（--continue）",
+            "リモートコントロールを有効にする(&N)（--remote-control）",
             "サンドボックスを有効にする(&S)",
             "すべてのツール権限確認をスキップ(&D)（毎回初期化）",
             "実行コマンドプレビュー(&V):",
@@ -230,9 +234,29 @@ mod tests {
             "詳細(&P):",
         ];
 
+        let maintenance_labels = [
+            "アップデート(&U)...",
+            "状態確認(&S)",
+            "起動(&A)",
+            "停止(&O)...",
+            "状態確認(&R)",
+            "常駐開始(&I)...",
+            "常駐停止(&X)...",
+            "削除プレビュー(&P)",
+            "古い会話を削除(&D)...",
+            "圧縮プレビュー(&V)",
+            "データベースを圧縮(&M)...",
+            "バックアップ確認(&K)",
+            "バックアップを削除(&B)...",
+            "実行結果(&L):",
+            "コピー(&Y)",
+            "クリア(&E)",
+        ];
+
         for (tab_name, tab_labels) in [
             ("launch tab", launch_labels.as_slice()),
             ("plugin tab", plugin_labels.as_slice()),
+            ("maintenance tab", maintenance_labels.as_slice()),
         ] {
             let mut seen = HashSet::new();
             for label in common_labels.iter().chain(tab_labels.iter()) {

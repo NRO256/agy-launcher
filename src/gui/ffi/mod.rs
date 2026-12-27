@@ -26,6 +26,8 @@ mod tests {
         assert_eq!(size_of::<LVCOLUMNW>(), 56);
         assert_eq!(size_of::<LVITEMW>(), 88);
         assert_eq!(size_of::<NMLISTVIEW>(), 64);
+        assert_eq!(size_of::<NMITEMACTIVATE>(), 72);
+        assert_eq!(size_of::<WINDOWPLACEMENT>(), 44);
         assert_eq!(size_of::<JOBOBJECT_BASIC_LIMIT_INFORMATION>(), 64);
         assert_eq!(size_of::<IO_COUNTERS>(), 48);
         assert_eq!(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(), 144);
@@ -45,11 +47,16 @@ mod tests {
         assert_eq!(offset_of!(NMLISTVIEW, uOldState), 36);
         assert_eq!(offset_of!(NMLISTVIEW, uChanged), 40);
         assert_eq!(offset_of!(NMLISTVIEW, lParam), 56);
+        assert_eq!(offset_of!(NMITEMACTIVATE, iItem), 24);
+        assert_eq!(offset_of!(NMITEMACTIVATE, lParam), 56);
+        assert_eq!(offset_of!(NMITEMACTIVATE, uKeyFlags), 64);
+        assert_eq!(offset_of!(WINDOWPLACEMENT, rcNormalPosition), 28);
 
         assert_eq!(align_of::<COPYDATASTRUCT>(), 8);
         assert_eq!(align_of::<WNDCLASSEXW>(), 8);
         assert_eq!(align_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(), 8);
         assert_eq!(align_of::<COMBOBOXINFO>(), 8);
         assert_eq!(align_of::<NMLISTVIEW>(), 8);
+        assert_eq!(align_of::<NMITEMACTIVATE>(), 8);
     }
 }

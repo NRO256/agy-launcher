@@ -4,6 +4,7 @@ pub mod command;
 pub mod config;
 pub mod gui;
 pub mod json_util;
+pub mod maintenance;
 pub mod plugin;
 pub mod process;
 pub mod quota;

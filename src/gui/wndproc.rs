@@ -1,11 +1,11 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
 
 use crate::app::{ActiveTab, AppState, QuotaState};
 use crate::process::{
-    WM_APP_CATALOG_UPDATED, WM_APP_PLUGIN_LIST_UPDATED, WM_APP_PLUGIN_OP_DONE,
-    WM_APP_QUOTA_UPDATED, current_unix_secs,
+    WM_APP_CATALOG_UPDATED, WM_APP_MAINTENANCE_OP_DONE, WM_APP_PLUGIN_LIST_UPDATED,
+    WM_APP_PLUGIN_OP_DONE, WM_APP_QUOTA_UPDATED, current_unix_secs,
 };
 
 use super::actions::{
@@ -18,15 +18,35 @@ use super::controls::{
     apply_fonts, apply_theme_to_controls, create_controls, layout_controls, set_status_text,
 };
 use super::ffi::*;
-use super::helpers::{ask_confirm_default_no, get_window_dpi, scale_dpi};
+use super::helpers::{ask_confirm_default_no, from_wide_ptr, get_window_dpi, scale_dpi};
 use super::main_window_style;
 use super::theme::{
     AppIcons, QuotaTone, StatusTone, ThemeBrushes, ThemePalette, apply_window_dwm_attributes,
-    classify_quota_tone, create_label_font, create_mono_font, create_ui_font, is_dark_mode,
-    is_high_contrast,
+    classify_quota_tone, create_label_font, create_mono_font, create_ui_font,
+    extract_app_icons_for_dpi, is_dark_mode, is_high_contrast,
 };
 
 pub(crate) const IDT_STATUS_REVERT: usize = 1;
+pub(crate) const WM_APP_FLUSH_PENDING_DIALOGS: u32 = WM_APP + 6;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PaintThemeSnapshot {
+    pub dark_mode: bool,
+    pub high_contrast: bool,
+    pub bg: HBRUSH,
+    pub tab_bg: HBRUSH,
+    pub surface: HBRUSH,
+    pub readonly_bg: HBRUSH,
+    pub warn_bg: HBRUSH,
+    pub danger_bg: HBRUSH,
+    pub ok_bg: HBRUSH,
+    pub h_ui_font: HFONT,
+    pub handles: ControlHandles,
+    pub quota_tone: QuotaTone,
+    pub preview_tone: QuotaTone,
+    pub status_tone: StatusTone,
+    pub skip_perm: bool,
+}
 
 #[derive(Default)]
 struct UiResources {
@@ -35,12 +55,51 @@ struct UiResources {
     h_mono_font: HFONT,
     icons: AppIcons,
     dark_mode: bool,
+    high_contrast: bool,
     brushes: ThemeBrushes,
 }
 
 thread_local! {
     pub(crate) static APP_STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
     static UI_RESOURCES: RefCell<UiResources> = RefCell::new(UiResources::default());
+    static PAINT_SNAPSHOT: Cell<PaintThemeSnapshot> = Cell::new(PaintThemeSnapshot::default());
+}
+
+pub(crate) fn get_paint_snapshot() -> PaintThemeSnapshot {
+    PAINT_SNAPSHOT.with(Cell::get)
+}
+
+fn sync_paint_snapshot_from_state(s: &AppState) {
+    let mut snap = PAINT_SNAPSHOT.with(Cell::get);
+    snap.handles = s.handles;
+    snap.quota_tone = classify_quota_tone(
+        s.current_quota_min_pct(),
+        matches!(s.quota_state, QuotaState::Failed(_)),
+    );
+    snap.preview_tone = s.preview_tone;
+    snap.status_tone = s.status_tone;
+    snap.skip_perm = s.dangerously_skip_permissions;
+    PAINT_SNAPSHOT.with(|c| c.set(snap));
+}
+
+fn sync_paint_snapshot_resources(
+    dark_mode: bool,
+    high_contrast: bool,
+    brushes: &ThemeBrushes,
+    h_ui_font: HFONT,
+) {
+    let mut snap = PAINT_SNAPSHOT.with(Cell::get);
+    snap.dark_mode = dark_mode;
+    snap.high_contrast = high_contrast;
+    snap.bg = brushes.bg;
+    snap.tab_bg = brushes.tab_bg;
+    snap.surface = brushes.surface;
+    snap.readonly_bg = brushes.readonly_bg;
+    snap.warn_bg = brushes.warn_bg;
+    snap.danger_bg = brushes.danger_bg;
+    snap.ok_bg = brushes.ok_bg;
+    snap.h_ui_font = h_ui_font;
+    PAINT_SNAPSHOT.with(|c| c.set(snap));
 }
 
 pub(crate) fn set_ui_icons(icons: AppIcons) {
@@ -52,20 +111,8 @@ pub(crate) fn set_ui_icons(icons: AppIcons) {
     });
 }
 
-pub(crate) fn get_theme_brushes_snapshot() -> Option<(bool, HBRUSH, HBRUSH, HBRUSH)> {
-    UI_RESOURCES.with(|cell| {
-        cell.try_borrow().ok().map(|r| {
-            (
-                r.dark_mode,
-                r.brushes.bg,
-                r.brushes.surface,
-                r.brushes.readonly_bg,
-            )
-        })
-    })
-}
-
 pub(crate) fn destroy_ui_resources() {
+    PAINT_SNAPSHOT.with(|c| c.set(PaintThemeSnapshot::default()));
     UI_RESOURCES.with(|cell| {
         if let Ok(mut res) = cell.try_borrow_mut() {
             unsafe {
@@ -106,9 +153,13 @@ pub(crate) fn with_state<R>(f: impl FnOnce(&AppState) -> R) -> Option<R> {
 
 pub(crate) fn with_state_mut<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
     APP_STATE.with(|cell| {
-        cell.try_borrow_mut()
-            .ok()
-            .and_then(|mut guard| guard.as_mut().map(f))
+        cell.try_borrow_mut().ok().and_then(|mut guard| {
+            guard.as_mut().map(|s| {
+                let result = f(s);
+                sync_paint_snapshot_from_state(s);
+                result
+            })
+        })
     })
 }
 
@@ -134,10 +185,10 @@ fn handle_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LR
             0
         }
         DM_GETDEFID => {
-            if with_state(|s| s.active_tab) == Some(ActiveTab::Plugins) {
-                0
-            } else {
+            if with_state(|s| s.active_tab) == Some(ActiveTab::Launch) {
                 (DC_HASDEFID << 16) | (IDC_OPEN_BTN as LRESULT)
+            } else {
+                0
             }
         }
         WM_GETMINMAXINFO => {
@@ -184,12 +235,26 @@ fn handle_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LR
             super::plugin_actions::on_plugin_op_done(hwnd);
             0
         }
+        WM_APP_MAINTENANCE_OP_DONE => {
+            super::maintenance_actions::on_maintenance_op_done(hwnd);
+            0
+        }
+        WM_APP_FLUSH_PENDING_DIALOGS => {
+            super::plugin_actions::flush_one_pending_dialog(hwnd);
+            0
+        }
         WM_DPICHANGED => {
             on_dpi_changed(hwnd, w_param, l_param);
             0
         }
-        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+        WM_SYSCOLORCHANGE => {
             refresh_theme(hwnd);
+            0
+        }
+        WM_SETTINGCHANGE => {
+            if should_refresh_theme_on_setting_change(w_param, l_param) {
+                refresh_theme(hwnd);
+            }
             0
         }
         WM_DROPFILES => {
@@ -197,13 +262,30 @@ fn handle_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LR
             0
         }
         WM_CLOSE => {
-            let is_plugin_busy = with_state(|s| s.plugin_busy).unwrap_or(false);
-            if is_plugin_busy
-                && !ask_confirm_default_no(
-                    hwnd,
-                    "処理中の終了確認",
-                    "プラグインの処理を実行中です。\nこのまま終了してもよろしいですか？",
-                )
+            if with_state(|s| s.modal_open).unwrap_or(false)
+                || unsafe { IsWindowEnabled(hwnd) } == 0
+            {
+                let popup = unsafe { GetLastActivePopup(hwnd) };
+                if popup != 0 && popup != hwnd {
+                    unsafe {
+                        SetForegroundWindow(popup);
+                    }
+                }
+                return 0;
+            }
+            let busy_msg = with_state(|s| match (s.plugin_busy, s.maintenance_busy) {
+                (true, true) => Some(
+                    "プラグインおよび管理処理を実行中です。\nこのまま終了してもよろしいですか？",
+                ),
+                (true, false) => {
+                    Some("プラグインの処理を実行中です。\nこのまま終了してもよろしいですか？")
+                }
+                (false, true) => Some("管理処理を実行中です。\nこのまま終了してもよろしいですか？"),
+                (false, false) => None,
+            })
+            .flatten();
+            if let Some(msg) = busy_msg
+                && !ask_confirm_default_no(hwnd, "処理中の終了確認", msg)
             {
                 return 0;
             }
@@ -216,6 +298,10 @@ fn handle_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LR
         }
         WM_DESTROY => {
             cancel_status_revert(hwnd);
+            unsafe {
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG, 0);
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL, 0);
+            }
             destroy_ui_resources();
             unsafe {
                 PostQuitMessage(0);
@@ -244,15 +330,23 @@ fn on_create(hwnd: HWND) {
     apply_fonts(&handles, h_ui_font, h_label_font, h_mono_font);
     apply_theme_to_controls(&handles, high_contrast, dark_mode);
 
+    let new_brushes = ThemeBrushes::new(&palette);
+    sync_paint_snapshot_resources(dark_mode, high_contrast, &new_brushes, h_ui_font);
+
+    let new_icons = extract_app_icons_for_dpi(dpi);
+    new_icons.apply_to_window(hwnd);
+
     UI_RESOURCES.with(|cell| {
         if let Ok(mut res) = cell.try_borrow_mut() {
             res.h_ui_font = h_ui_font;
             res.h_label_font = h_label_font;
             res.h_mono_font = h_mono_font;
             res.dark_mode = dark_mode;
-            res.brushes.destroy();
-            res.brushes = ThemeBrushes::new(&palette);
-            res.icons.apply_to_window(hwnd);
+            res.high_contrast = high_contrast;
+            let mut old_brushes = std::mem::replace(&mut res.brushes, new_brushes);
+            old_brushes.destroy();
+            res.icons.destroy();
+            res.icons = new_icons;
         }
     });
 
@@ -285,19 +379,37 @@ fn on_create(hwnd: HWND) {
     start_quota_fetch(hwnd, false);
 }
 
+fn should_refresh_theme_on_setting_change(w_param: WPARAM, l_param: LPARAM) -> bool {
+    if w_param == SPI_SETHIGHCONTRAST as usize || l_param == 0 {
+        return true;
+    }
+    let section = unsafe { from_wide_ptr(l_param as *const u16) };
+    section.eq_ignore_ascii_case("ImmersiveColorSet")
+        || section.eq_ignore_ascii_case("WindowsThemeElement")
+        || section.eq_ignore_ascii_case("HighContrast")
+        || section.eq_ignore_ascii_case("Policy")
+}
+
 fn refresh_theme(hwnd: HWND) {
     let high_contrast = is_high_contrast();
     let dark_mode = is_dark_mode(high_contrast);
     let palette = ThemePalette::for_mode(dark_mode);
     apply_window_dwm_attributes(hwnd, dark_mode);
 
-    UI_RESOURCES.with(|cell| {
+    let new_brushes = ThemeBrushes::new(&palette);
+    let h_ui_font = UI_RESOURCES.with(|cell| cell.try_borrow().map(|r| r.h_ui_font).unwrap_or(0));
+    sync_paint_snapshot_resources(dark_mode, high_contrast, &new_brushes, h_ui_font);
+
+    let mut old_brushes = UI_RESOURCES.with(|cell| {
         if let Ok(mut res) = cell.try_borrow_mut() {
             res.dark_mode = dark_mode;
-            res.brushes.destroy();
-            res.brushes = ThemeBrushes::new(&palette);
+            res.high_contrast = high_contrast;
+            std::mem::replace(&mut res.brushes, new_brushes)
+        } else {
+            new_brushes
         }
     });
+    old_brushes.destroy();
 
     if let Some(handles) = get_handles_snapshot() {
         apply_theme_to_controls(&handles, high_contrast, dark_mode);
@@ -323,16 +435,16 @@ fn refresh_theme(hwnd: HWND) {
 }
 
 fn on_erase_bkgnd(hwnd: HWND, w_param: WPARAM) -> LRESULT {
-    if is_high_contrast() {
+    let snap = get_paint_snapshot();
+    if snap.high_contrast {
         return unsafe { DefWindowProcW(hwnd, WM_ERASEBKGND, w_param, 0) };
     }
-    let bg_brush = UI_RESOURCES.with(|cell| cell.try_borrow().map(|r| r.brushes.bg).unwrap_or(0));
-    if bg_brush != 0 {
+    if snap.bg != 0 {
         let hdc = w_param as HDC;
         let mut rc = RECT::default();
         if unsafe { GetClientRect(hwnd, &raw mut rc) } != 0 {
             unsafe {
-                FillRect(hdc, &raw const rc, bg_brush);
+                FillRect(hdc, &raw const rc, snap.bg);
             }
             return 1;
         }
@@ -353,9 +465,24 @@ fn on_get_minmax_info(hwnd: HWND, l_param: LPARAM) {
     };
     unsafe {
         AdjustWindowRectExForDpi(&raw mut min_rect, main_window_style(), 1, 0, dpi);
+    }
+    let mut min_w = min_rect.right - min_rect.left;
+    let mut min_h = min_rect.bottom - min_rect.top;
+    let h_mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if h_mon != 0 {
+        let mut mi = MONITORINFO::default();
+        if unsafe { GetMonitorInfoW(h_mon, &raw mut mi) } != 0 {
+            let floor = scale_dpi(320, dpi);
+            let work_w = (mi.rcWork.right - mi.rcWork.left).max(floor);
+            let work_h = (mi.rcWork.bottom - mi.rcWork.top).max(floor);
+            min_w = min_w.min(work_w);
+            min_h = min_h.min(work_h);
+        }
+    }
+    unsafe {
         let mmi = &mut *(l_param as *mut MINMAXINFO);
-        mmi.ptMinTrackSize.x = min_rect.right - min_rect.left;
-        mmi.ptMinTrackSize.y = min_rect.bottom - min_rect.top;
+        mmi.ptMinTrackSize.x = min_w;
+        mmi.ptMinTrackSize.y = min_h;
     }
 }
 
@@ -398,18 +525,23 @@ fn on_notify(hwnd: HWND, l_param: LPARAM) -> LRESULT {
                 super::plugin_actions::on_plugin_list_notify(hwnd, l_param);
                 return 0;
             }
-            NM_DBLCLK | NM_RETURN => {
+            NM_DBLCLK => {
+                let act = unsafe { &*(l_param as *const NMITEMACTIVATE) };
+                if act.iItem >= 0 {
+                    super::plugin_actions::on_plugin_list_activate(hwnd);
+                }
+                return 0;
+            }
+            NM_RETURN => {
                 super::plugin_actions::on_plugin_list_activate(hwnd);
                 return 0;
             }
             NM_CUSTOMDRAW => {
-                let high_contrast = is_high_contrast();
-                let dark_mode = UI_RESOURCES
-                    .with(|cell| cell.try_borrow().map(|r| r.dark_mode).unwrap_or(false));
+                let snap = get_paint_snapshot();
                 return super::plugin_actions::on_plugin_list_custom_draw(
                     l_param,
-                    dark_mode,
-                    high_contrast,
+                    snap.dark_mode,
+                    snap.high_contrast,
                 );
             }
             _ => {}
@@ -421,7 +553,7 @@ fn on_notify(hwnd: HWND, l_param: LPARAM) -> LRESULT {
 fn on_status_revert_timer(hwnd: HWND) {
     cancel_status_revert(hwnd);
     let updated = with_state_mut(|s| {
-        if s.plugin_busy || s.is_refreshing || s.status_tone == StatusTone::Error {
+        if s.is_any_operation_busy() || s.is_refreshing || s.status_tone == StatusTone::Error {
             return None;
         }
         s.restore_persistent_status();
@@ -435,42 +567,34 @@ fn on_status_revert_timer(hwnd: HWND) {
 }
 
 fn on_ctl_color_edit(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
-    if is_high_contrast() {
+    let snap = get_paint_snapshot();
+    if snap.high_contrast {
         return unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) };
     }
-    let (dark_mode, surface) = UI_RESOURCES.with(|cell| {
-        cell.try_borrow()
-            .map(|r| (r.dark_mode, r.brushes.surface))
-            .unwrap_or((false, 0))
-    });
-    if surface != 0 {
-        let palette = ThemePalette::for_mode(dark_mode);
+    if snap.surface != 0 {
+        let palette = ThemePalette::for_mode(snap.dark_mode);
         let hdc = w_param as HDC;
         unsafe {
             SetTextColor(hdc, palette.text_color);
             SetBkColor(hdc, palette.surface_color);
         }
-        return surface;
+        return snap.surface;
     }
     unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
 }
 
 fn on_ctl_color_btn(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
-    if is_high_contrast() {
+    let snap = get_paint_snapshot();
+    if snap.high_contrast {
         return unsafe { DefWindowProcW(hwnd, WM_CTLCOLORBTN, w_param, l_param) };
     }
     let ctrl = l_param as HWND;
-    let (dark_mode, bg, tab_bg) = UI_RESOURCES.with(|cell| {
-        cell.try_borrow()
-            .map(|r| (r.dark_mode, r.brushes.bg, r.brushes.tab_bg))
-            .unwrap_or((false, 0, 0))
-    });
-    let palette = ThemePalette::for_mode(dark_mode);
-    let in_tab = get_handles_snapshot().is_some_and(|h| h.is_tab_page_static_or_check(ctrl));
-    let (brush, bk_color) = if in_tab && tab_bg != 0 {
-        (tab_bg, palette.tab_bg_color)
+    let palette = ThemePalette::for_mode(snap.dark_mode);
+    let in_tab = snap.handles.is_tab_page_static_or_check(ctrl);
+    let (brush, bk_color) = if in_tab && snap.tab_bg != 0 {
+        (snap.tab_bg, palette.tab_bg_color)
     } else {
-        (bg, palette.bg_color)
+        (snap.bg, palette.bg_color)
     };
     if brush != 0 {
         let hdc = w_param as HDC;
@@ -484,139 +608,106 @@ fn on_ctl_color_btn(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
 }
 
 fn on_ctl_color_static(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
-    if is_high_contrast() {
+    let snap = get_paint_snapshot();
+    if snap.high_contrast {
         return unsafe { DefWindowProcW(hwnd, WM_CTLCOLORSTATIC, w_param, l_param) };
     }
     let ctrl = l_param as HWND;
     let hdc = w_param as HDC;
-
-    let (dark_mode, bg, tab_bg, readonly_bg, warn_bg, danger_bg, ok_bg) =
-        UI_RESOURCES.with(|cell| {
-            cell.try_borrow()
-                .map(|r| {
-                    (
-                        r.dark_mode,
-                        r.brushes.bg,
-                        r.brushes.tab_bg,
-                        r.brushes.readonly_bg,
-                        r.brushes.warn_bg,
-                        r.brushes.danger_bg,
-                        r.brushes.ok_bg,
-                    )
-                })
-                .unwrap_or((false, 0, 0, 0, 0, 0, 0))
-        });
-    let palette = ThemePalette::for_mode(dark_mode);
-
-    let info = with_state(|s| {
-        let quota_tone = classify_quota_tone(
-            s.current_quota_min_pct(),
-            matches!(s.quota_state, QuotaState::Failed(_)),
-        );
-        (
-            s.handles,
-            quota_tone,
-            s.preview_tone,
-            s.status_tone,
-            s.dangerously_skip_permissions,
-        )
-    });
-
-    let Some((handles, quota_tone, preview_tone, status_tone, skip_perm)) = info else {
-        return unsafe { DefWindowProcW(hwnd, WM_CTLCOLORSTATIC, w_param, l_param) };
-    };
+    let palette = ThemePalette::for_mode(snap.dark_mode);
+    let handles = snap.handles;
 
     if ctrl == handles.quota_edit {
-        match quota_tone {
-            QuotaTone::Danger if danger_bg != 0 => {
+        match snap.quota_tone {
+            QuotaTone::Danger if snap.danger_bg != 0 => {
                 unsafe {
                     SetTextColor(hdc, palette.danger_text);
                     SetBkColor(hdc, palette.danger_bg);
                 }
-                return danger_bg;
+                return snap.danger_bg;
             }
-            QuotaTone::Warning if warn_bg != 0 => {
+            QuotaTone::Warning if snap.warn_bg != 0 => {
                 unsafe {
                     SetTextColor(hdc, palette.warn_text);
                     SetBkColor(hdc, palette.warn_bg);
                 }
-                return warn_bg;
+                return snap.warn_bg;
             }
             _ => {}
         }
     } else if ctrl == handles.preview_edit {
-        match preview_tone {
-            QuotaTone::Danger if danger_bg != 0 => {
+        match snap.preview_tone {
+            QuotaTone::Danger if snap.danger_bg != 0 => {
                 unsafe {
                     SetTextColor(hdc, palette.danger_text);
                     SetBkColor(hdc, palette.danger_bg);
                 }
-                return danger_bg;
+                return snap.danger_bg;
             }
-            QuotaTone::Warning if warn_bg != 0 => {
+            QuotaTone::Warning if snap.warn_bg != 0 => {
                 unsafe {
                     SetTextColor(hdc, palette.warn_text);
                     SetBkColor(hdc, palette.warn_bg);
                 }
-                return warn_bg;
+                return snap.warn_bg;
             }
             _ => {}
         }
     } else if ctrl == handles.status_edit {
-        match status_tone {
-            StatusTone::Error if danger_bg != 0 => {
+        match snap.status_tone {
+            StatusTone::Error if snap.danger_bg != 0 => {
                 unsafe {
                     SetTextColor(hdc, palette.danger_text);
                     SetBkColor(hdc, palette.danger_bg);
                 }
-                return danger_bg;
+                return snap.danger_bg;
             }
-            StatusTone::Warning if warn_bg != 0 => {
+            StatusTone::Warning if snap.warn_bg != 0 => {
                 unsafe {
                     SetTextColor(hdc, palette.warn_text);
                     SetBkColor(hdc, palette.warn_bg);
                 }
-                return warn_bg;
+                return snap.warn_bg;
             }
-            StatusTone::Success if ok_bg != 0 => {
+            StatusTone::Success if snap.ok_bg != 0 => {
                 unsafe {
                     SetTextColor(hdc, palette.ok_text);
                     SetBkColor(hdc, palette.ok_bg);
                 }
-                return ok_bg;
+                return snap.ok_bg;
             }
             _ => {}
         }
-    } else if ctrl == handles.skip_perm_chk && skip_perm && tab_bg != 0 {
+    } else if ctrl == handles.skip_perm_chk && snap.skip_perm && snap.tab_bg != 0 {
         unsafe {
             SetTextColor(hdc, palette.danger_text);
             SetBkColor(hdc, palette.tab_bg_color);
         }
-        return tab_bg;
+        return snap.tab_bg;
     }
 
-    if handles.is_readonly_edit(ctrl) && readonly_bg != 0 {
+    if handles.is_readonly_edit(ctrl) && snap.readonly_bg != 0 {
         unsafe {
             SetTextColor(hdc, palette.text_color);
             SetBkColor(hdc, palette.readonly_bg_color);
         }
-        return readonly_bg;
+        return snap.readonly_bg;
     }
 
-    if handles.is_tab_page_static_or_check(ctrl) && tab_bg != 0 {
+    if handles.is_tab_page_static_or_check(ctrl) && snap.tab_bg != 0 {
         unsafe {
             SetTextColor(hdc, palette.text_color);
             SetBkColor(hdc, palette.tab_bg_color);
         }
-        return tab_bg;
+        return snap.tab_bg;
     }
 
-    if bg != 0 {
+    if snap.bg != 0 {
         unsafe {
             SetTextColor(hdc, palette.text_color);
             SetBkColor(hdc, palette.bg_color);
         }
-        return bg;
+        return snap.bg;
     }
 
     unsafe { DefWindowProcW(hwnd, WM_CTLCOLORSTATIC, w_param, l_param) }
@@ -700,6 +791,16 @@ fn on_dpi_changed(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) {
                 (0, 0, 0, 0, 0, 0)
             }
         });
+
+    if active_ui != 0 {
+        let mut snap = get_paint_snapshot();
+        snap.h_ui_font = active_ui;
+        PAINT_SNAPSHOT.with(|c| c.set(snap));
+    }
+
+    let new_icons = extract_app_icons_for_dpi(new_dpi);
+    new_icons.apply_to_window(hwnd);
+    set_ui_icons(new_icons);
 
     if let Some(handles) = get_handles_snapshot() {
         apply_fonts(&handles, active_ui, active_label, active_mono);

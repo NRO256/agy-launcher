@@ -2,15 +2,89 @@ use std::path::Path;
 
 use crate::catalog::is_valid_token_value;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LaunchTarget {
+    #[default]
+    Chat,
+    AgentView,
+    WebHub,
+}
+
+impl LaunchTarget {
+    pub const ALL: [Self; 3] = [Self::Chat, Self::AgentView, Self::WebHub];
+
+    pub const fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::AgentView => "agentview",
+            Self::WebHub => "hub",
+        }
+    }
+
+    pub fn from_config_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "agentview" => Self::AgentView,
+            "hub" => Self::WebHub,
+            _ => Self::Chat,
+        }
+    }
+
+    pub const fn label_ja(self) -> &'static str {
+        match self {
+            Self::Chat => "通常チャット（ターミナル）",
+            Self::AgentView => "Agent View（会話一覧）",
+            Self::WebHub => "Web UI（--hub）",
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Chat => 0,
+            Self::AgentView => 1,
+            Self::WebHub => 2,
+        }
+    }
+
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::AgentView,
+            2 => Self::WebHub,
+            _ => Self::Chat,
+        }
+    }
+
+    pub const fn uses_model_options(self) -> bool {
+        !matches!(self, Self::AgentView)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchSpec {
     pub workspace: String,
+    pub target: LaunchTarget,
+    pub remote_agent: bool,
+    pub remote_project: Option<String>,
+    pub remote_control: bool,
     pub model_id: String,
     pub effort: Option<String>,
     pub mode: Option<String>,
     pub continue_session: bool,
     pub sandbox: bool,
     pub dangerously_skip_permissions: bool,
+}
+
+pub fn validate_remote_project(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with('-') {
+        return Err("リモートプロジェクト名に先頭ハイフン（-）は指定できません。".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("リモートプロジェクト名に不正な制御文字が含まれています。".to_string());
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 pub(crate) fn strip_trailing_sep(s: &str) -> &str {
@@ -86,17 +160,29 @@ pub fn validate_workspace_str(workspace: &str) -> Result<&str, String> {
     if trimmed.is_empty() {
         return Err("ワークスペースのパスが入力されていません。".to_string());
     }
-    if trimmed.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+    if trimmed.chars().any(|c| c.is_control()) {
         return Err("ワークスペースのパスに不正な制御文字が含まれています。".to_string());
     }
     Ok(strip_trailing_sep(trimmed))
 }
 
 pub fn build_agy_args(spec: &LaunchSpec) -> Result<Vec<String>, String> {
+    if spec.target == LaunchTarget::AgentView {
+        let mut args = Vec::with_capacity(2);
+        args.push("agentview".to_string());
+        if spec.remote_agent {
+            args.push("--remote-agent".to_string());
+        }
+        return Ok(args);
+    }
+
     if !is_valid_token_value(&spec.model_id) {
         return Err("選択されたモデルIDが不正です。".to_string());
     }
-    let mut args = Vec::with_capacity(8);
+    let mut args = Vec::with_capacity(12);
+    if spec.target == LaunchTarget::WebHub {
+        args.push("--hub".to_string());
+    }
     args.push("--model".to_string());
     args.push(spec.model_id.clone());
 
@@ -120,25 +206,47 @@ pub fn build_agy_args(spec: &LaunchSpec) -> Result<Vec<String>, String> {
         args.push("--continue".to_string());
     }
 
-    if spec.sandbox {
-        args.push("--sandbox".to_string());
-    }
+    if spec.remote_agent {
+        args.push("--remote-agent".to_string());
+        if let Some(ref raw_proj) = spec.remote_project
+            && let Some(proj) = validate_remote_project(raw_proj)?
+        {
+            args.push("--project".to_string());
+            args.push(proj);
+        }
+    } else {
+        if spec.sandbox {
+            args.push("--sandbox".to_string());
+        }
 
-    if spec.dangerously_skip_permissions {
-        args.push("--dangerously-skip-permissions".to_string());
+        if spec.dangerously_skip_permissions {
+            args.push("--dangerously-skip-permissions".to_string());
+        }
+
+        if spec.remote_control && spec.target == LaunchTarget::Chat {
+            args.push("--remote-control".to_string());
+        }
     }
 
     Ok(args)
 }
 
+fn format_preview_arg(arg: &str) -> String {
+    if arg.chars().any(|c| c.is_whitespace() || c == '"') {
+        format!("\"{}\"", arg.replace('"', "\\\""))
+    } else {
+        arg.to_string()
+    }
+}
+
 pub fn build_preview_command(spec: &LaunchSpec) -> Result<String, String> {
     let args = build_agy_args(spec)?;
-    let cap = 3 + args.iter().map(|a| a.len() + 1).sum::<usize>();
+    let cap = 3 + args.iter().map(|a| a.len() + 3).sum::<usize>();
     let mut out = String::with_capacity(cap);
     out.push_str("agy");
     for a in &args {
         out.push(' ');
-        out.push_str(a);
+        out.push_str(&format_preview_arg(a));
     }
     Ok(out)
 }
@@ -249,6 +357,10 @@ mod tests {
     fn test_build_agy_args_integrated_vs_non_integrated() {
         let integrated = LaunchSpec {
             workspace: "C:\\Antigravity".to_string(),
+            target: LaunchTarget::Chat,
+            remote_agent: false,
+            remote_project: None,
+            remote_control: false,
             model_id: "gemini-4-hydrogen-high".to_string(),
             effort: None,
             mode: Some("plan".to_string()),
@@ -270,6 +382,10 @@ mod tests {
 
         let non_integrated = LaunchSpec {
             workspace: "C:\\Antigravity".to_string(),
+            target: LaunchTarget::Chat,
+            remote_agent: false,
+            remote_project: None,
+            remote_control: false,
             model_id: "gemini-pro-orchestrator-g1-pro".to_string(),
             effort: Some("high".to_string()),
             mode: None,
@@ -284,9 +400,98 @@ mod tests {
     }
 
     #[test]
+    fn test_build_agy_args_remote_agent_hub_and_agentview() {
+        let remote_chat = LaunchSpec {
+            workspace: String::new(),
+            target: LaunchTarget::Chat,
+            remote_agent: true,
+            remote_project: Some("my remote proj".to_string()),
+            remote_control: true,
+            model_id: "gemini-4-hydrogen-high".to_string(),
+            effort: None,
+            mode: Some("auto".to_string()),
+            continue_session: false,
+            sandbox: true,
+            dangerously_skip_permissions: true,
+        };
+        assert_eq!(
+            build_agy_args(&remote_chat).expect("valid remote"),
+            vec![
+                "--model",
+                "gemini-4-hydrogen-high",
+                "--mode",
+                "auto",
+                "--remote-agent",
+                "--project",
+                "my remote proj"
+            ]
+        );
+        assert_eq!(
+            build_preview_command(&remote_chat).expect("preview"),
+            "agy --model gemini-4-hydrogen-high --mode auto --remote-agent --project \"my remote proj\""
+        );
+
+        let local_rc = LaunchSpec {
+            workspace: "C:\\Antigravity".to_string(),
+            target: LaunchTarget::Chat,
+            remote_agent: false,
+            remote_project: None,
+            remote_control: true,
+            model_id: "gemini-4-hydrogen-high".to_string(),
+            effort: None,
+            mode: None,
+            continue_session: false,
+            sandbox: false,
+            dangerously_skip_permissions: false,
+        };
+        assert_eq!(
+            build_agy_args(&local_rc).expect("valid rc"),
+            vec!["--model", "gemini-4-hydrogen-high", "--remote-control"]
+        );
+
+        let agent_view_local = LaunchSpec {
+            target: LaunchTarget::AgentView,
+            remote_agent: false,
+            ..local_rc.clone()
+        };
+        assert_eq!(
+            build_agy_args(&agent_view_local).expect("agentview"),
+            vec!["agentview"]
+        );
+
+        let agent_view_remote = LaunchSpec {
+            target: LaunchTarget::AgentView,
+            remote_agent: true,
+            ..local_rc.clone()
+        };
+        assert_eq!(
+            build_agy_args(&agent_view_remote).expect("agentview remote"),
+            vec!["agentview", "--remote-agent"]
+        );
+
+        let hub_local = LaunchSpec {
+            target: LaunchTarget::WebHub,
+            remote_control: true,
+            ..local_rc
+        };
+        assert_eq!(
+            build_agy_args(&hub_local).expect("hub"),
+            vec!["--hub", "--model", "gemini-4-hydrogen-high"]
+        );
+
+        assert!(validate_remote_project("--evil").is_err());
+        assert!(validate_remote_project("bad\nproj").is_err());
+        assert_eq!(validate_remote_project("   ").expect("empty"), None);
+    }
+
+    #[test]
     fn test_rejects_malicious_model_id() {
         let bad = LaunchSpec {
             workspace: "C:\\Antigravity".to_string(),
+            target: LaunchTarget::Chat,
+            remote_agent: false,
+            remote_project: None,
+            remote_control: false,
             model_id: "--evil".to_string(),
             effort: None,
             mode: None,
@@ -367,5 +572,9 @@ mod tests {
             r"\\server\share\sub"
         );
         assert!(validate_workspace_str(r#"  ""  "#).is_err());
+        assert!(validate_workspace_str("C:\\Work\\bad\tpath").is_err());
+        assert!(validate_workspace_str("C:\\Work\\bad\x07bell").is_err());
+        assert!(validate_workspace_str("C:\\Work\\bad\x1besc").is_err());
+        assert!(validate_workspace_str("C:\\Work\\bad\x7fdel").is_err());
     }
 }

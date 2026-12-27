@@ -3,6 +3,7 @@ pub(crate) mod actions;
 pub(crate) mod controls;
 pub(crate) mod ffi;
 pub(crate) mod helpers;
+pub(crate) mod maintenance_actions;
 pub(crate) mod modal;
 pub(crate) mod plugin_actions;
 pub(crate) mod plugin_dialogs;
@@ -23,10 +24,7 @@ use controls::{
 };
 use ffi::*;
 use helpers::{HandleGuard, move_focus_next_tab_item, scale_dpi, show_error_dialog, to_wide};
-use theme::extract_app_icons;
-use wndproc::{
-    APP_STATE, destroy_ui_resources, get_handles_snapshot, set_ui_icons, with_state, wnd_proc,
-};
+use wndproc::{APP_STATE, destroy_ui_resources, get_handles_snapshot, with_state, wnd_proc};
 
 const WINDOW_CLASS_NAME: &str = "AgyLauncherMainWindowClass";
 const WINDOW_TITLE: &str = "agy-launcher";
@@ -87,6 +85,29 @@ pub(super) fn is_key_down(vk: i32) -> bool {
     unsafe { (GetKeyState(vk) as u16 & 0x8000) != 0 }
 }
 
+pub(crate) fn clamp_window_rect_to_work_area(
+    saved: (i32, i32, i32, i32),
+    min_w: i32,
+    min_h: i32,
+    work: RECT,
+) -> (i32, i32, i32, i32) {
+    let (sx, sy, sw, sh) = saved;
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let eff_min_w = min_w.max(1).min(work_w);
+    let eff_min_h = min_h.max(1).min(work_h);
+    let clamped_w = sw.clamp(eff_min_w, work_w);
+    let clamped_h = sh.clamp(eff_min_h, work_h);
+    let max_x = (work.right - clamped_w).max(work.left);
+    let max_y = (work.bottom - clamped_h).max(work.top);
+    (
+        sx.clamp(work.left, max_x),
+        sy.clamp(work.top, max_y),
+        clamped_w,
+        clamped_h,
+    )
+}
+
 fn resolve_initial_window_rect(
     saved: (Option<i32>, Option<i32>, Option<i32>, Option<i32>),
     default_w: i32,
@@ -95,39 +116,31 @@ fn resolve_initial_window_rect(
     min_h: i32,
 ) -> (i32, i32, i32, i32) {
     if let (Some(sx), Some(sy), Some(sw), Some(sh)) = saved {
-        let w = sw.max(min_w);
-        let h = sh.max(min_h);
+        let probe_w = sw.max(1);
+        let probe_h = sh.max(1);
         let rc = RECT {
             left: sx,
             top: sy,
-            right: sx + w,
-            bottom: sy + h,
+            right: sx.saturating_add(probe_w),
+            bottom: sy.saturating_add(probe_h),
         };
         let h_mon = unsafe { MonitorFromRect(&raw const rc, MONITOR_DEFAULTTONEAREST) };
         if h_mon != 0 {
             let mut mi = MONITORINFO::default();
             if unsafe { GetMonitorInfoW(h_mon, &raw mut mi) } != 0 {
-                let work = mi.rcWork;
-                let work_w = (work.right - work.left).max(min_w);
-                let work_h = (work.bottom - work.top).max(min_h);
-                let clamped_w = w.min(work_w);
-                let clamped_h = h.min(work_h);
-                let max_x = (work.right - clamped_w).max(work.left);
-                let max_y = (work.bottom - clamped_h).max(work.top);
-                return (
-                    sx.clamp(work.left, max_x),
-                    sy.clamp(work.top, max_y),
-                    clamped_w,
-                    clamped_h,
-                );
+                return clamp_window_rect_to_work_area((sx, sy, sw, sh), min_w, min_h, mi.rcWork);
             }
         }
     }
-    let (x, y) = calc_centered_window_pos(default_w, default_h);
-    (x, y, default_w, default_h)
+    calc_centered_window_rect(default_w, default_h, min_w, min_h)
 }
 
-fn calc_centered_window_pos(win_w: i32, win_h: i32) -> (i32, i32) {
+fn calc_centered_window_rect(
+    win_w: i32,
+    win_h: i32,
+    min_w: i32,
+    min_h: i32,
+) -> (i32, i32, i32, i32) {
     let mut pt = POINT::default();
     unsafe {
         GetCursorPos(&raw mut pt);
@@ -137,16 +150,21 @@ fn calc_centered_window_pos(win_w: i32, win_h: i32) -> (i32, i32) {
         let mut mi = MONITORINFO::default();
         if unsafe { GetMonitorInfoW(h_mon, &raw mut mi) } != 0 {
             let work = mi.rcWork;
-            let work_w = (work.right - work.left).max(0);
-            let work_h = (work.bottom - work.top).max(0);
-            let raw_x = work.left + (work_w - win_w) / 2;
-            let raw_y = work.top + (work_h - win_h) / 2;
-            let max_x = (work.right - win_w).max(work.left);
-            let max_y = (work.bottom - win_h).max(work.top);
-            return (raw_x.clamp(work.left, max_x), raw_y.clamp(work.top, max_y));
+            let work_w = (work.right - work.left).max(1);
+            let work_h = (work.bottom - work.top).max(1);
+            let eff_w = win_w.clamp(min_w.max(1).min(work_w), work_w);
+            let eff_h = win_h.clamp(min_h.max(1).min(work_h), work_h);
+            let raw_x = work.left + (work_w - eff_w) / 2;
+            let raw_y = work.top + (work_h - eff_h) / 2;
+            return clamp_window_rect_to_work_area(
+                (raw_x, raw_y, eff_w, eff_h),
+                min_w,
+                min_h,
+                work,
+            );
         }
     }
-    (CW_USEDEFAULT, CW_USEDEFAULT)
+    (CW_USEDEFAULT, CW_USEDEFAULT, win_w, win_h)
 }
 
 pub fn run_gui() -> Result<(), String> {
@@ -190,7 +208,9 @@ pub fn run_gui() -> Result<(), String> {
                 if IsIconic(existing) != 0 {
                     ShowWindow(existing, SW_RESTORE);
                 }
-                SetForegroundWindow(existing);
+                let popup = GetLastActivePopup(existing);
+                let target = if popup != 0 { popup } else { existing };
+                SetForegroundWindow(target);
             }
             return Ok(());
         }
@@ -221,19 +241,15 @@ pub fn run_gui() -> Result<(), String> {
     let h_inst = unsafe { GetModuleHandleW(null_mut()) };
     let class_w = to_wide(WINDOW_CLASS_NAME);
     let title_w = to_wide(WINDOW_TITLE);
-    let icons = extract_app_icons();
-    let h_icon_large = icons.large;
-    let h_icon_small = icons.small;
-    set_ui_icons(icons);
 
     let wc = WNDCLASSEXW {
         lpfnWndProc: Some(wnd_proc),
         hInstance: h_inst,
-        hIcon: h_icon_large,
+        hIcon: 0,
         hCursor: unsafe { LoadCursorW(0, IDC_ARROW as *const u16) },
         hbrBackground: unsafe { GetSysColorBrush(COLOR_BTNFACE) },
         lpszClassName: class_w.as_ptr(),
-        hIconSm: h_icon_small,
+        hIconSm: 0,
         ..Default::default()
     };
 
@@ -342,8 +358,11 @@ pub fn run_gui() -> Result<(), String> {
             break;
         }
 
+        let main_enabled = unsafe { IsWindowEnabled(hwnd_main) } != 0;
+
         // コンボボックスのドロップダウン展開中の Enter / Esc は通常ディスパッチに任せ誤起動・誤終了を防ぐ
-        if msg.message == WM_KEYDOWN && matches!(msg.wParam, VK_RETURN | VK_ESCAPE) {
+        if main_enabled && msg.message == WM_KEYDOWN && matches!(msg.wParam, VK_RETURN | VK_ESCAPE)
+        {
             if let Some(handles) = get_handles_snapshot() {
                 let focus = unsafe { GetFocus() };
                 if let Some(combo) = find_dropped_combo_for_focus(&handles, focus) {
@@ -357,7 +376,11 @@ pub fn run_gui() -> Result<(), String> {
                     continue;
                 }
             }
-            if msg.wParam == VK_ESCAPE {
+            if msg.wParam == VK_ESCAPE
+                && !is_key_down(VK_CONTROL)
+                && !is_key_down(VK_MENU)
+                && !is_key_down(VK_SHIFT)
+            {
                 unsafe {
                     PostMessageW(hwnd_main, WM_CLOSE, 0, 0);
                 }
@@ -365,65 +388,79 @@ pub fn run_gui() -> Result<(), String> {
             }
         }
 
-        if msg.message == WM_KEYDOWN
+        if main_enabled
+            && msg.message == WM_KEYDOWN
             && msg.wParam == VK_TAB
             && is_key_down(VK_CONTROL)
             && !is_key_down(VK_MENU)
             && let Some(handles) = get_handles_snapshot()
         {
-            let next_tab = match with_state(|s| s.active_tab).unwrap_or_default() {
-                crate::app::ActiveTab::Launch => crate::app::ActiveTab::Plugins,
-                crate::app::ActiveTab::Plugins => crate::app::ActiveTab::Launch,
+            let cur_tab = with_state(|s| s.active_tab).unwrap_or_default();
+            let next_tab = if is_key_down(VK_SHIFT) {
+                cur_tab.prev()
+            } else {
+                cur_tab.next()
             };
-            let next_idx = usize::from(next_tab == crate::app::ActiveTab::Plugins);
             if handles.tab_ctrl != 0 {
                 unsafe {
-                    SendMessageW(handles.tab_ctrl, TCM_SETCURSEL, next_idx, 0);
+                    SendMessageW(handles.tab_ctrl, TCM_SETCURSEL, next_tab.tab_index(), 0);
                 }
             }
             plugin_actions::switch_active_tab(hwnd_main, next_tab, true);
             continue;
         }
 
-        if msg.message == WM_KEYDOWN
+        if main_enabled
+            && msg.message == WM_KEYDOWN
             && msg.wParam == VK_TAB
             && !is_key_down(VK_CONTROL)
             && !is_key_down(VK_MENU)
             && let Some(handles) = get_handles_snapshot()
         {
             let focus = unsafe { GetFocus() };
-            if focus != 0 && (focus == handles.plugin_detail_edit || focus == handles.preview_edit)
+            if focus != 0
+                && (focus == handles.plugin_detail_edit
+                    || focus == handles.preview_edit
+                    || focus == handles.maint_output_edit)
             {
                 move_focus_next_tab_item(hwnd_main, focus, is_key_down(VK_SHIFT));
                 continue;
             }
         }
 
-        if msg.message == WM_CHAR
+        if main_enabled
+            && msg.message == WM_CHAR
             && msg.wParam == 0x09
             && let Some(handles) = get_handles_snapshot()
-            && (msg.hwnd == handles.plugin_detail_edit || msg.hwnd == handles.preview_edit)
+            && (msg.hwnd == handles.plugin_detail_edit
+                || msg.hwnd == handles.preview_edit
+                || msg.hwnd == handles.maint_output_edit)
         {
             continue;
         }
 
-        if msg.message == WM_KEYDOWN
+        if main_enabled
+            && msg.message == WM_KEYDOWN
             && msg.wParam == VK_F5
             && !is_key_down(VK_CONTROL)
             && !is_key_down(VK_MENU)
             && !is_key_down(VK_SHIFT)
         {
             let refresh_id = match with_state(|s| s.active_tab).unwrap_or_default() {
-                crate::app::ActiveTab::Launch => IDC_MODEL_REFRESH,
-                crate::app::ActiveTab::Plugins => IDC_PLUGIN_REFRESH,
+                crate::app::ActiveTab::Launch => Some(IDC_MODEL_REFRESH),
+                crate::app::ActiveTab::Plugins => Some(IDC_PLUGIN_REFRESH),
+                crate::app::ActiveTab::Maintenance => None,
             };
-            unsafe {
-                PostMessageW(hwnd_main, WM_COMMAND, refresh_id, 0);
+            if let Some(cmd_id) = refresh_id {
+                unsafe {
+                    PostMessageW(hwnd_main, WM_COMMAND, cmd_id, 0);
+                }
             }
             continue;
         }
 
-        if msg.message == WM_KEYDOWN
+        if main_enabled
+            && msg.message == WM_KEYDOWN
             && msg.wParam == VK_A
             && is_key_down(VK_CONTROL)
             && !is_key_down(VK_MENU)
@@ -439,7 +476,8 @@ pub fn run_gui() -> Result<(), String> {
             }
         }
 
-        if msg.message == WM_CHAR
+        if main_enabled
+            && msg.message == WM_CHAR
             && msg.wParam == 0x01
             && let Some(handles) = get_handles_snapshot()
             && is_ctrl_a_target(&handles, msg.hwnd)
@@ -472,4 +510,72 @@ pub fn init_dll_search_policy() {
 
 pub fn show_fatal_error(title: &str, msg: &str) {
     show_error_dialog(0, title, msg);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::actions::{should_save_as_maximized, workspace_rect_to_screen};
+    use super::clamp_window_rect_to_work_area;
+    use super::ffi::{
+        RECT, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL, UINT, WPF_RESTORETOMAXIMIZED,
+    };
+
+    #[test]
+    fn test_should_save_as_maximized() {
+        assert!(should_save_as_maximized(SW_SHOWMAXIMIZED as UINT, 0));
+        assert!(should_save_as_maximized(
+            SW_SHOWMINIMIZED as UINT,
+            WPF_RESTORETOMAXIMIZED
+        ));
+        assert!(!should_save_as_maximized(SW_SHOWMINIMIZED as UINT, 0));
+        assert!(!should_save_as_maximized(
+            SW_SHOWNORMAL as UINT,
+            WPF_RESTORETOMAXIMIZED
+        ));
+    }
+
+    #[test]
+    fn test_workspace_rect_to_screen_offset() {
+        // 上部40px・左部60pxにタスクバーがあるワークエリア
+        let monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let work = RECT {
+            left: 60,
+            top: 40,
+            right: 1920,
+            bottom: 1080,
+        };
+        let normal = RECT {
+            left: 100,
+            top: 200,
+            right: 860,
+            bottom: 940,
+        };
+        let screen = workspace_rect_to_screen(normal, work, monitor);
+        assert_eq!(screen.left, 160);
+        assert_eq!(screen.top, 240);
+        assert_eq!(screen.right, 920);
+        assert_eq!(screen.bottom, 980);
+    }
+
+    #[test]
+    fn test_clamp_window_rect_to_narrow_work_area() {
+        // ワークエリアが最小サイズ(660x700)より狭い場合でもパニックせず収まること
+        let narrow_work = RECT {
+            left: 40,
+            top: 30,
+            right: 540,
+            bottom: 530,
+        };
+        let (x, y, w, h) =
+            clamp_window_rect_to_work_area((-500, 9999, 800, 900), 660, 700, narrow_work);
+        assert_eq!(w, 500);
+        assert_eq!(h, 500);
+        assert_eq!(x, 40);
+        assert_eq!(y, 30);
+    }
 }
