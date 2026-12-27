@@ -423,7 +423,7 @@ mod tests {
     "name": "gdocs",
     "enabled": true,
     "version": "0.0.10",
-    "path": "C:\\Users\\nori3\\.gemini\\config\\plugins\\gdocs",
+    "path": "C:\\Users\\example\\.gemini\\config\\plugins\\gdocs",
     "skills": [
       "gdocs"
     ]
@@ -432,7 +432,7 @@ mod tests {
     "name": "gdrive",
     "enabled": false,
     "version": "0.0.12",
-    "path": "C:\\Users\\nori3\\.gemini\\config\\plugins\\gdrive",
+    "path": "C:\\Users\\example\\.gemini\\config\\plugins\\gdrive",
     "skills": [
       "gdrive"
     ]
@@ -446,7 +446,7 @@ mod tests {
         assert_eq!(items[0].version, "0.0.10");
         assert_eq!(
             items[0].path,
-            r"C:\Users\nori3\.gemini\config\plugins\gdocs"
+            r"C:\Users\example\.gemini\config\plugins\gdocs"
         );
         assert_eq!(items[0].skills, vec!["gdocs"]);
         assert_eq!(items[0].components_summary(), "スキル 1");
@@ -495,7 +495,7 @@ mod tests {
     #[test]
     fn parses_real_validate_json_with_warning_and_with_missing_manifest_error() {
         let warn_json = r#"{
-  "dir": "C:\\Users\\nori3\\.gemini\\config\\plugins\\gdocs",
+  "dir": "C:\\Users\\example\\.gemini\\config\\plugins\\gdocs",
   "manifest": "plugin.json",
   "name": "gdocs",
   "agentPluginsSpec": false,
