@@ -428,9 +428,13 @@ pub(crate) fn apply_listview_theme(hwnd_lv: HWND, high_contrast: bool, dark_mode
         return;
     }
     if high_contrast {
+        const CLR_DEFAULT: LPARAM = 0xFF00_0000u32 as LPARAM;
         let empty = to_wide("");
         unsafe {
             let _ = SetWindowTheme(hwnd_lv, empty.as_ptr(), empty.as_ptr());
+            SendMessageW(hwnd_lv, LVM_SETBKCOLOR, 0, CLR_DEFAULT);
+            SendMessageW(hwnd_lv, LVM_SETTEXTBKCOLOR, 0, CLR_DEFAULT);
+            SendMessageW(hwnd_lv, LVM_SETTEXTCOLOR, 0, CLR_DEFAULT);
         }
     } else {
         let palette = ThemePalette::for_mode(dark_mode);

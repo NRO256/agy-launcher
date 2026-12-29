@@ -6,7 +6,8 @@ use agy_launcher_lib::catalog::{
     parse_models_tsv, serialize_cache,
 };
 use agy_launcher_lib::command::{
-    build_agy_args, build_pwsh_script, build_wt_args, encode_utf16le_base64,
+    LaunchTarget, build_agy_args, build_preview_command, build_pwsh_script, build_wt_args,
+    encode_utf16le_base64,
 };
 use agy_launcher_lib::config::{AppConfig, DataPaths, atomic_write_file, load_config};
 use agy_launcher_lib::maintenance::{
@@ -343,6 +344,107 @@ fn test_end_to_end_maintenance_tab_state_commands_and_output_formatting() {
 
     state.clear_maintenance_output();
     assert!(state.last_maintenance_result.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_end_to_end_launch_targets_and_remote_options_roundtrip() {
+    let dir = make_temp_dir("launch_targets_e2e");
+    let config_path = dir.join("agy-launcher.ini");
+    let cache_path = dir.join("agy-models.cache");
+
+    // 1. リモートエージェント + Web UI (--hub) + リモートプロジェクト名の INI 往復
+    let mut state = AppState::new(
+        AppConfig::default(),
+        load_catalog_from_cache(&cache_path),
+        DataPaths {
+            config_path: config_path.clone(),
+            cache_path: cache_path.clone(),
+            using_fallback_dir: false,
+        },
+    );
+    state.launch_target = LaunchTarget::WebHub;
+    state.remote_agent = true;
+    state.remote_project = "my-cloud-proj".to_string();
+    state.continue_session = true;
+    state.save_config("").expect("save remote hub config");
+
+    let reloaded = AppState::new(
+        load_config(&config_path),
+        load_catalog_from_cache(&cache_path),
+        DataPaths {
+            config_path: config_path.clone(),
+            cache_path: cache_path.clone(),
+            using_fallback_dir: false,
+        },
+    );
+    assert_eq!(reloaded.launch_target, LaunchTarget::WebHub);
+    assert!(reloaded.remote_agent);
+    assert_eq!(reloaded.remote_project, "my-cloud-proj");
+    assert!(reloaded.continue_session);
+    assert!(!reloaded.requires_local_workspace());
+
+    // ワークスペース空文字でもリモート起動仕様とプレビューが生成できること
+    let spec = reloaded.build_launch_spec("").expect("remote hub spec");
+    let args = build_agy_args(&spec).expect("remote hub args");
+    assert!(args.contains(&"--hub".to_string()));
+    assert!(args.contains(&"--remote-agent".to_string()));
+    assert!(args.contains(&"--project".to_string()));
+    assert!(args.contains(&"my-cloud-proj".to_string()));
+    assert!(args.contains(&"--continue".to_string()));
+    let preview = build_preview_command(&spec).expect("preview");
+    assert!(preview.starts_with("agy --hub "));
+
+    // 2. Agent View（ワークスペース不要・モデル引数なし）の往復
+    let mut av_state = reloaded;
+    av_state.launch_target = LaunchTarget::AgentView;
+    av_state.remote_agent = false;
+    av_state.save_config("").expect("save agentview config");
+
+    let av_reloaded = AppState::new(
+        load_config(&config_path),
+        load_catalog_from_cache(&cache_path),
+        DataPaths {
+            config_path: config_path.clone(),
+            cache_path: cache_path.clone(),
+            using_fallback_dir: false,
+        },
+    );
+    assert_eq!(av_reloaded.launch_target, LaunchTarget::AgentView);
+    assert!(!av_reloaded.requires_local_workspace());
+    let av_spec = av_reloaded.build_launch_spec("").expect("agentview spec");
+    assert_eq!(
+        build_agy_args(&av_spec).expect("av args"),
+        vec!["agentview"]
+    );
+
+    // 3. ローカル通常チャット + リモートコントロール有効の往復
+    let mut rc_state = av_reloaded;
+    rc_state.launch_target = LaunchTarget::Chat;
+    rc_state.remote_agent = false;
+    rc_state.remote_control = true;
+    rc_state
+        .save_config("C:\\Antigravity")
+        .expect("save remote control config");
+
+    let rc_reloaded = AppState::new(
+        load_config(&config_path),
+        load_catalog_from_cache(&cache_path),
+        DataPaths {
+            config_path,
+            cache_path,
+            using_fallback_dir: false,
+        },
+    );
+    assert_eq!(rc_reloaded.launch_target, LaunchTarget::Chat);
+    assert!(rc_reloaded.remote_control);
+    assert!(rc_reloaded.requires_local_workspace());
+    let rc_spec = rc_reloaded
+        .build_launch_spec("C:\\Antigravity")
+        .expect("rc spec");
+    let rc_args = build_agy_args(&rc_spec).expect("rc args");
+    assert!(rc_args.contains(&"--remote-control".to_string()));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
