@@ -25,7 +25,9 @@ use super::plugin_dialogs::{
 };
 use super::theme::{StatusTone, ThemePalette};
 use super::uia_notify::announce_uia;
-use super::wndproc::{get_handles_snapshot, invalidate_ctrl, with_state, with_state_mut};
+use super::wndproc::{
+    get_handles_snapshot, get_paint_snapshot, invalidate_ctrl, with_state, with_state_mut,
+};
 
 thread_local! {
     static REPOPULATING_PLUGIN_LIST: Cell<bool> = const { Cell::new(false) };
@@ -54,7 +56,7 @@ pub(super) fn switch_active_tab(hwnd: HWND, next_tab: ActiveTab, move_focus: boo
     let prep = with_state_mut(|s| {
         let changed = s.active_tab != next_tab;
         s.active_tab = next_tab;
-        if changed && !s.is_any_operation_busy() && !s.is_refreshing {
+        if changed && !s.is_any_operation_busy() && !s.plugin_list_loading && !s.is_refreshing {
             s.restore_persistent_status();
         }
         let need_lazy_load = next_tab == ActiveTab::Plugins && !s.plugin_loaded_once;
@@ -64,7 +66,7 @@ pub(super) fn switch_active_tab(hwnd: HWND, next_tab: ActiveTab, move_focus: boo
             s.handles,
             changed,
             need_lazy_load,
-            s.plugin_busy,
+            s.is_plugin_busy(),
             s.maintenance_busy,
             has_sel,
             enabled,
@@ -200,15 +202,20 @@ pub(super) fn sync_plugin_buttons_and_focus(
 }
 
 pub(super) fn start_plugin_list_fetch(hwnd: HWND, announce_on_start: bool) {
+    cancel_status_revert(hwnd);
     let prep = with_state_mut(|s| {
-        if s.plugin_busy {
+        if s.is_plugin_busy() {
             return None;
         }
         if !spawn_plugin_list_fetch(hwnd) {
             return None;
         }
-        s.plugin_busy = true;
-        if matches!(s.plugin_list_state, PluginListState::Idle) {
+        s.plugin_list_loading = true;
+        let should_show_loading = matches!(
+            s.plugin_list_state,
+            PluginListState::Idle | PluginListState::Failed(_)
+        ) || matches!(&s.plugin_list_state, PluginListState::Loaded(list) if list.is_empty());
+        if should_show_loading {
             s.plugin_list_state = PluginListState::Loading;
             s.refresh_plugin_detail_text();
         }
@@ -233,6 +240,7 @@ pub(super) fn start_plugin_list_fetch(hwnd: HWND, announce_on_start: bool) {
     set_window_text(handles.status_edit, &status_text);
     set_window_text(handles.plugin_detail_edit, &detail_text);
     invalidate_ctrl(handles.status_edit);
+    invalidate_ctrl(handles.plugin_listview);
     sync_plugin_buttons_and_focus(&handles, true, has_sel, enabled);
     if announce_on_start {
         announce_uia(hwnd, "プラグイン一覧を取得しています");
@@ -333,7 +341,7 @@ pub(super) fn on_plugin_list_updated(hwnd: HWND) {
     };
 
     let prep = with_state_mut(|s| {
-        s.plugin_busy = false;
+        s.plugin_list_loading = false;
         let is_err = res.is_err();
         let err_msg = res.as_ref().err().cloned();
         s.apply_plugin_list_result(res);
@@ -369,6 +377,7 @@ pub(super) fn on_plugin_list_updated(hwnd: HWND) {
         } else {
             format!("プラグイン一覧を更新しました。{count}件")
         };
+        let still_busy = s.is_plugin_busy();
 
         (
             s.handles,
@@ -379,6 +388,7 @@ pub(super) fn on_plugin_list_updated(hwnd: HWND) {
             s.plugin_detail_text.clone(),
             has_sel,
             enabled,
+            still_busy,
             uia_msg,
         )
     });
@@ -392,6 +402,7 @@ pub(super) fn on_plugin_list_updated(hwnd: HWND) {
         detail_text,
         has_sel,
         enabled,
+        still_busy,
         uia_msg,
     )) = prep
     else {
@@ -403,7 +414,7 @@ pub(super) fn on_plugin_list_updated(hwnd: HWND) {
     set_window_text(handles.plugin_detail_edit, &detail_text);
     set_window_text(handles.status_edit, &status_text);
     invalidate_ctrl(handles.status_edit);
-    sync_plugin_buttons_and_focus(&handles, false, has_sel, enabled);
+    sync_plugin_buttons_and_focus(&handles, still_busy, has_sel, enabled);
     announce_uia(hwnd, &uia_msg);
 }
 
@@ -441,7 +452,7 @@ pub(super) fn on_plugin_list_notify(_hwnd: HWND, l_param: LPARAM) {
         let enabled = s.selected_plugin().map(|p| p.enabled);
         (
             s.handles,
-            s.plugin_busy,
+            s.is_plugin_busy(),
             s.plugin_detail_text.clone(),
             has_sel,
             enabled,
@@ -456,7 +467,7 @@ pub(super) fn on_plugin_list_notify(_hwnd: HWND, l_param: LPARAM) {
 
 pub(super) fn on_plugin_list_activate(hwnd: HWND) {
     let can_validate =
-        with_state(|s| !s.plugin_busy && s.selected_plugin().is_some()).unwrap_or(false);
+        with_state(|s| !s.is_plugin_busy() && s.selected_plugin().is_some()).unwrap_or(false);
     if can_validate {
         on_plugin_validate(hwnd);
     }
@@ -466,7 +477,7 @@ pub(super) fn on_plugin_list_context_menu(hwnd: HWND, l_param: LPARAM) {
     let Some((handles, busy, has_sel, enabled)) = with_state(|s| {
         (
             s.handles,
-            s.plugin_busy,
+            s.is_plugin_busy(),
             s.selected_plugin().is_some(),
             s.selected_plugin().map(|p| p.enabled),
         )
@@ -625,19 +636,40 @@ pub(super) fn on_plugin_list_custom_draw(
                     rc.right -= pad_x;
                     if rc.bottom > rc.top && rc.right > rc.left {
                         let palette = ThemePalette::for_mode(dark_mode);
+                        let snap = get_paint_snapshot();
                         let wide = to_wide(msg);
                         unsafe {
+                            let old_font = if snap.h_ui_font != 0 {
+                                SelectObject(cd.nmcd.hdc, snap.h_ui_font)
+                            } else {
+                                0
+                            };
                             SetBkMode(cd.nmcd.hdc, TRANSPARENT);
                             if !high_contrast {
                                 SetTextColor(cd.nmcd.hdc, palette.muted_text_color);
                             }
+                            let mut calc_rc = rc;
                             DrawTextW(
                                 cd.nmcd.hdc,
                                 wide.as_ptr(),
                                 -1,
-                                &raw mut rc,
-                                DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX,
+                                &raw mut calc_rc,
+                                DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT,
                             );
+                            let text_h = (calc_rc.bottom - calc_rc.top).max(0);
+                            let avail_h = (rc.bottom - rc.top).max(0);
+                            let mut draw_rc = rc;
+                            draw_rc.top = rc.top + ((avail_h - text_h) / 2).max(0);
+                            DrawTextW(
+                                cd.nmcd.hdc,
+                                wide.as_ptr(),
+                                -1,
+                                &raw mut draw_rc,
+                                DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
+                            );
+                            if old_font != 0 {
+                                SelectObject(cd.nmcd.hdc, old_font);
+                            }
                         }
                     }
                 }
@@ -663,14 +695,15 @@ pub(super) fn on_plugin_command(hwnd: HWND, ctrl_id: usize) {
 }
 
 fn start_plugin_op(hwnd: HWND, op: PluginOpKind, target: String) {
+    cancel_status_revert(hwnd);
     let prep = with_state_mut(|s| {
-        if s.plugin_busy {
+        if s.is_plugin_busy() {
             return None;
         }
         if !spawn_plugin_operation(hwnd, op, target.clone()) {
             return None;
         }
-        s.plugin_busy = true;
+        s.plugin_op_busy = true;
         s.set_live_status_prefix(&format!(
             "プラグイン「{target}」の{}を実行中...",
             op.label_ja()
@@ -692,7 +725,7 @@ fn start_plugin_op(hwnd: HWND, op: PluginOpKind, target: String) {
 
 fn on_plugin_toggle(hwnd: HWND, enable: bool) {
     let selected_name = with_state(|s| {
-        if s.plugin_busy {
+        if s.is_plugin_busy() {
             return None;
         }
         s.selected_plugin().map(|p| p.name.clone())
@@ -719,7 +752,7 @@ fn on_plugin_toggle(hwnd: HWND, enable: bool) {
 
 fn on_plugin_validate(hwnd: HWND) {
     let selected = with_state(|s| {
-        if s.plugin_busy {
+        if s.is_plugin_busy() {
             return None;
         }
         s.selected_plugin()
@@ -783,7 +816,7 @@ fn on_plugin_open_dir(hwnd: HWND) {
 
 fn on_plugin_uninstall(hwnd: HWND) {
     let selected = with_state(|s| {
-        if s.plugin_busy {
+        if s.is_plugin_busy() {
             return None;
         }
         s.selected_plugin()
@@ -812,7 +845,7 @@ fn on_plugin_uninstall(hwnd: HWND) {
 }
 
 pub(super) fn on_plugin_install(hwnd: HWND, initial_target: Option<&str>) {
-    let is_busy = with_state(|s| s.plugin_busy).unwrap_or(false);
+    let is_busy = with_state(|s| s.is_plugin_busy()).unwrap_or(false);
     if is_busy {
         return;
     }
@@ -822,7 +855,7 @@ pub(super) fn on_plugin_install(hwnd: HWND, initial_target: Option<&str>) {
 }
 
 fn on_plugin_import(hwnd: HWND) {
-    let is_busy = with_state(|s| s.plugin_busy).unwrap_or(false);
+    let is_busy = with_state(|s| s.is_plugin_busy()).unwrap_or(false);
     if is_busy {
         return;
     }
@@ -866,10 +899,17 @@ pub(super) fn on_plugin_op_done(hwnd: HWND) {
     let op_summary = res.summary.clone();
 
     let prep = with_state_mut(|s| {
-        s.plugin_busy = false;
+        s.plugin_op_busy = false;
         if let Some(report) = res.validate_report {
             s.last_validate_report = Some(report);
             s.refresh_plugin_detail_text();
+        } else if res.success
+            && matches!(
+                res.op,
+                PluginOpKind::Install | PluginOpKind::Uninstall | PluginOpKind::Import
+            )
+        {
+            s.clear_validate_report();
         }
         s.set_live_status_with_tone(&res.summary, op_tone);
         let immediate_dialog = if s.modal_open {
@@ -882,24 +922,28 @@ pub(super) fn on_plugin_op_done(hwnd: HWND) {
         };
         let has_sel = s.selected_plugin().is_some();
         let enabled = s.selected_plugin().map(|p| p.enabled);
+        let still_busy = s.is_plugin_busy();
         (
             s.handles,
             s.status_text.clone(),
             s.plugin_detail_text.clone(),
             has_sel,
             enabled,
+            still_busy,
             immediate_dialog,
         )
     });
 
-    let Some((handles, status_text, detail_text, has_sel, enabled, immediate_dialog)) = prep else {
+    let Some((handles, status_text, detail_text, has_sel, enabled, still_busy, immediate_dialog)) =
+        prep
+    else {
         return;
     };
 
     set_window_text(handles.status_edit, &status_text);
     invalidate_ctrl(handles.status_edit);
     set_window_text(handles.plugin_detail_edit, &detail_text);
-    sync_plugin_buttons_and_focus(&handles, false, has_sel, enabled);
+    sync_plugin_buttons_and_focus(&handles, still_busy, has_sel, enabled);
     announce_uia(hwnd, &op_summary);
 
     if op_tone == StatusTone::Success && !should_refresh {

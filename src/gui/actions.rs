@@ -525,15 +525,20 @@ pub(super) fn on_copy_data(hwnd: HWND, l_param: LPARAM) -> LRESULT {
         return 0;
     };
     if let Some(handles) = get_handles_snapshot() {
-        let should_switch_to_launch =
-            with_state(|s| s.active_tab != ActiveTab::Launch && !s.modal_open).unwrap_or(false);
+        let (should_switch_to_launch, can_move_focus) = with_state(|s| {
+            (
+                s.active_tab != ActiveTab::Launch,
+                !s.modal_open && unsafe { IsWindowEnabled(hwnd) } != 0,
+            )
+        })
+        .unwrap_or((false, false));
         if should_switch_to_launch {
             if handles.tab_ctrl != 0 {
                 unsafe {
                     SendMessageW(handles.tab_ctrl, TCM_SETCURSEL, 0, 0);
                 }
             }
-            super::plugin_actions::switch_active_tab(hwnd, ActiveTab::Launch, true);
+            super::plugin_actions::switch_active_tab(hwnd, ActiveTab::Launch, can_move_focus);
         }
         set_window_text(handles.ws_combo, &resolved);
         update_preview_with_ws(&handles, &resolved);

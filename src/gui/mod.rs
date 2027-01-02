@@ -179,7 +179,16 @@ pub fn run_gui() -> Result<(), String> {
     let _mutex_guard = HandleGuard(h_mutex);
     if h_mutex != 0 && unsafe { GetLastError() == ERROR_ALREADY_EXISTS } {
         let cls = to_wide(WINDOW_CLASS_NAME);
-        let existing = unsafe { FindWindowW(cls.as_ptr(), null()) };
+        let mut existing = 0;
+        for attempt in 0..20 {
+            existing = unsafe { FindWindowW(cls.as_ptr(), null()) };
+            if existing != 0 {
+                break;
+            }
+            if attempt < 19 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
         if existing != 0 {
             if let Some(ref ws) = initial_ws {
                 let wide = to_wide(ws);
@@ -212,8 +221,8 @@ pub fn run_gui() -> Result<(), String> {
                 let target = if popup != 0 { popup } else { existing };
                 SetForegroundWindow(target);
             }
-            return Ok(());
         }
+        return Ok(());
     }
 
     unsafe {

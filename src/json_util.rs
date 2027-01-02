@@ -143,39 +143,40 @@ pub(crate) fn decode_json_string_with_len(input: &str) -> Option<(String, usize)
                     'f' => out.push('\u{000C}'),
                     'u' => {
                         let start_rest = idx + 2;
-                        let mut hex_chars = input[start_rest..].chars();
-                        if let Some(code) = parse_hex4(&mut hex_chars) {
-                            // 4文字分のイテレータを進める
-                            for _ in 0..4 {
-                                iter.next();
-                            }
-                            if (0xD800..=0xDBFF).contains(&code) {
-                                let after_hi = start_rest + 4;
-                                if let Some(rest_after_u) = input[after_hi..].strip_prefix("\\u") {
-                                    let mut low_chars = rest_after_u.chars();
-                                    if let Some(low) = parse_hex4(&mut low_chars)
-                                        && (0xDC00..=0xDFFF).contains(&low)
-                                    {
-                                        for _ in 0..6 {
-                                            iter.next();
-                                        }
-                                        let combined =
-                                            0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
-                                        if let Some(ch) = char::from_u32(combined) {
-                                            out.push(ch);
-                                        }
-                                        continue;
+                        let mut hex_chars = input.get(start_rest..)?.chars();
+                        let code = parse_hex4(&mut hex_chars)?;
+                        // 4文字分のイテレータを進める
+                        for _ in 0..4 {
+                            iter.next();
+                        }
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            let after_hi = start_rest + 4;
+                            if let Some(rest_after_u) =
+                                input.get(after_hi..).and_then(|s| s.strip_prefix("\\u"))
+                            {
+                                let mut low_chars = rest_after_u.chars();
+                                if let Some(low) = parse_hex4(&mut low_chars)
+                                    && (0xDC00..=0xDFFF).contains(&low)
+                                {
+                                    for _ in 0..6 {
+                                        iter.next();
                                     }
+                                    let combined =
+                                        0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                    if let Some(ch) = char::from_u32(combined) {
+                                        out.push(ch);
+                                    }
+                                    continue;
                                 }
-                                out.push('\u{FFFD}');
-                            } else if (0xDC00..=0xDFFF).contains(&code) {
-                                out.push('\u{FFFD}');
-                            } else if let Some(ch) = char::from_u32(code) {
-                                out.push(ch);
                             }
+                            out.push('\u{FFFD}');
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            out.push('\u{FFFD}');
+                        } else if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
                         }
                     }
-                    other => out.push(other),
+                    _ => return None,
                 }
             }
             other => out.push(other),
@@ -251,4 +252,30 @@ pub(crate) fn parse_json_string_array_at(json: &str, pos: usize) -> Option<(Vec<
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_unicode_and_unknown_escapes() {
+        assert_eq!(decode_json_string_with_len(r#"\u12""#), None);
+        assert_eq!(decode_json_string_with_len(r#"\uZZZZ""#), None);
+        assert_eq!(decode_json_string_with_len(r#"\uD83D\uZZZZ""#), None);
+        assert_eq!(decode_json_string_with_len(r#"\x41""#), None);
+        assert_eq!(decode_json_string_with_len(r#"\a""#), None);
+    }
+
+    #[test]
+    fn preserves_surrogate_pair_and_lone_surrogate_handling() {
+        let (emoji, _) = decode_json_string_with_len(r#"\uD83D\uDE00""#).expect("surrogate pair");
+        assert_eq!(emoji, "😀");
+        let (hi, _) = decode_json_string_with_len(r#"\uD800""#).expect("lone high");
+        assert_eq!(hi, "\u{FFFD}");
+        let (lo, _) = decode_json_string_with_len(r#"\uDC00""#).expect("lone low");
+        assert_eq!(lo, "\u{FFFD}");
+        let (ok, _) = decode_json_string_with_len(r#"a\"\\\/\b\f\n\r\t\u0041""#).expect("valid");
+        assert_eq!(ok, "a\"\\/\u{0008}\u{000C}\n\r\tA");
+    }
 }

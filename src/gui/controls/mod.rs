@@ -1,10 +1,13 @@
 mod create;
+mod dark_draw;
 mod dark_tab;
 mod layout;
 
 use super::ffi::*;
 use super::helpers::{set_window_text, to_wide};
-use super::theme::{apply_classic_on_dark_theme, apply_control_theme, apply_listview_theme};
+use super::theme::{
+    apply_classic_on_dark_theme, apply_combobox_theme, apply_control_theme, apply_listview_theme,
+};
 
 pub(crate) use create::{create_controls, show_tab_controls};
 pub(crate) use layout::layout_controls;
@@ -443,14 +446,19 @@ pub(crate) fn apply_theme_to_controls(
 ) {
     for hwnd in [
         handles.ws_combo,
-        handles.ws_browse,
         handles.target_combo,
-        handles.remote_proj_edit,
         handles.model_combo,
-        handles.model_refresh,
-        handles.quota_edit,
         handles.effort_combo,
         handles.mode_combo,
+    ] {
+        apply_combobox_theme(hwnd, high_contrast, dark_mode);
+    }
+
+    for hwnd in [
+        handles.ws_browse,
+        handles.remote_proj_edit,
+        handles.model_refresh,
+        handles.quota_edit,
         handles.preview_edit,
         handles.copy_btn,
         handles.status_edit,

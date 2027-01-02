@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::command::strip_trailing_sep;
+use crate::command::{is_valid_url, strip_trailing_sep};
 
 use super::PluginOpKind;
 
@@ -33,21 +33,41 @@ fn ensure_no_control_or_leading_dash(value: &str, label: &str) -> Result<(), Str
 pub fn validate_plugin_name(name: &str) -> Result<String, String> {
     let trimmed = name.trim();
     ensure_no_control_or_leading_dash(trimmed, "プラグイン名")?;
+    if trimmed.contains('"') {
+        return Err("プラグイン名に不正な引用符が含まれています。".to_string());
+    }
     if trimmed.contains(['/', '\\']) || trimmed.contains("..") {
         return Err("プラグイン名にパス区切り文字や '..' は含められません。".to_string());
     }
     Ok(trimmed.to_string())
 }
 
+fn has_http_or_https_scheme(s: &str) -> bool {
+    (s.len() >= 8 && s.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
+        || (s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"http://"))
+}
+
 pub fn validate_install_target(target: &str) -> Result<String, String> {
     let cleaned = strip_outer_quotes(target);
     ensure_no_control_or_leading_dash(cleaned, "インストール対象")?;
+    if cleaned.contains('"') {
+        return Err("インストール対象に不正な引用符が含まれています。".to_string());
+    }
+    if has_http_or_https_scheme(cleaned) {
+        if !is_valid_url(cleaned, true) {
+            return Err("インストール対象の URL が不正です。".to_string());
+        }
+        return Ok(cleaned.to_string());
+    }
     Ok(strip_trailing_sep(cleaned).to_string())
 }
 
 pub fn validate_import_source(source: &str) -> Result<String, String> {
     let cleaned = strip_outer_quotes(source);
     ensure_no_control_or_leading_dash(cleaned, "インポート元")?;
+    if cleaned.contains('"') {
+        return Err("インポート元に不正な引用符が含まれています。".to_string());
+    }
     if cleaned.eq_ignore_ascii_case("gemini") {
         return Ok("gemini".to_string());
     }
@@ -59,7 +79,11 @@ pub fn validate_import_source(source: &str) -> Result<String, String> {
 
 pub fn detect_dropped_plugin_dir(raw_path: &str) -> Option<String> {
     let cleaned = strip_outer_quotes(raw_path);
-    if cleaned.is_empty() || cleaned.chars().any(char::is_control) || cleaned.starts_with('-') {
+    if cleaned.is_empty()
+        || cleaned.contains('"')
+        || cleaned.chars().any(char::is_control)
+        || cleaned.starts_with('-')
+    {
         return None;
     }
     let path = Path::new(cleaned);
@@ -176,11 +200,30 @@ mod tests {
             validate_install_target("my-plugin@official").unwrap(),
             "my-plugin@official"
         );
+        // 正当な URL（大文字スキーム含む）は末尾スラッシュを保持する
+        assert_eq!(
+            validate_install_target("https://example.com/plugin/").unwrap(),
+            "https://example.com/plugin/"
+        );
+        assert_eq!(
+            validate_install_target("HTTPS://Example.com/plugin/").unwrap(),
+            "HTTPS://Example.com/plugin/"
+        );
+        assert_eq!(
+            validate_install_target("HTTP://example.com/plugin/").unwrap(),
+            "HTTP://example.com/plugin/"
+        );
+        // 内部引用符や空ホスト URL は拒否する
+        assert!(validate_install_target(r#"C:\plugins\"evil"#).is_err());
+        assert!(validate_install_target("https:///").is_err());
+        assert!(validate_install_target("https://:443/plugin").is_err());
+        assert!(validate_install_target("https://example.com/a b").is_err());
         assert!(validate_install_target("--help").is_err());
         assert!(validate_install_target("").is_err());
 
         assert_eq!(validate_import_source("Gemini").unwrap(), "gemini");
         assert_eq!(validate_import_source(" CLAUDE ").unwrap(), "claude");
+        assert!(validate_import_source(r#"C:\import\"evil"#).is_err());
         assert!(validate_import_source("-flag").is_err());
     }
 

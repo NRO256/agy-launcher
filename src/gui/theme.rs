@@ -324,6 +324,7 @@ pub(crate) struct ThemeBrushes {
     pub tab_bg: HBRUSH,
     pub surface: HBRUSH,
     pub readonly_bg: HBRUSH,
+    pub border: HBRUSH,
     pub warn_bg: HBRUSH,
     pub danger_bg: HBRUSH,
     pub ok_bg: HBRUSH,
@@ -336,6 +337,7 @@ impl ThemeBrushes {
             tab_bg: unsafe { CreateSolidBrush(palette.tab_bg_color) },
             surface: unsafe { CreateSolidBrush(palette.surface_color) },
             readonly_bg: unsafe { CreateSolidBrush(palette.readonly_bg_color) },
+            border: unsafe { CreateSolidBrush(palette.border_color) },
             warn_bg: unsafe { CreateSolidBrush(palette.warn_bg) },
             danger_bg: unsafe { CreateSolidBrush(palette.danger_bg) },
             ok_bg: unsafe { CreateSolidBrush(palette.ok_bg) },
@@ -348,6 +350,7 @@ impl ThemeBrushes {
             &mut self.tab_bg,
             &mut self.surface,
             &mut self.readonly_bg,
+            &mut self.border,
             &mut self.warn_bg,
             &mut self.danger_bg,
             &mut self.ok_bg,
@@ -423,15 +426,63 @@ pub(crate) fn apply_classic_on_dark_theme(hwnd: HWND, high_contrast: bool, dark_
     }
 }
 
+pub(crate) fn apply_combobox_theme(hwnd: HWND, high_contrast: bool, dark_mode: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    let mut info = COMBOBOXINFO::default();
+    let has_info = unsafe { GetComboBoxInfo(hwnd, &raw mut info) } != 0;
+    if high_contrast {
+        let empty = to_wide("");
+        unsafe {
+            let _ = SetWindowTheme(hwnd, empty.as_ptr(), empty.as_ptr());
+            if has_info {
+                if info.hwndList != 0 {
+                    let _ = SetWindowTheme(info.hwndList, empty.as_ptr(), empty.as_ptr());
+                }
+                if info.hwndItem != 0 && info.hwndItem != hwnd {
+                    let _ = SetWindowTheme(info.hwndItem, empty.as_ptr(), empty.as_ptr());
+                }
+            }
+        }
+    } else {
+        let combo_theme = if dark_mode {
+            to_wide("DarkMode_CFD")
+        } else {
+            to_wide("Explorer")
+        };
+        let sub_theme = if dark_mode {
+            to_wide("DarkMode_Explorer")
+        } else {
+            to_wide("Explorer")
+        };
+        unsafe {
+            let _ = SetWindowTheme(hwnd, combo_theme.as_ptr(), null());
+            if has_info {
+                if info.hwndList != 0 {
+                    let _ = SetWindowTheme(info.hwndList, sub_theme.as_ptr(), null());
+                }
+                if info.hwndItem != 0 && info.hwndItem != hwnd {
+                    let _ = SetWindowTheme(info.hwndItem, sub_theme.as_ptr(), null());
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn apply_listview_theme(hwnd_lv: HWND, high_contrast: bool, dark_mode: bool) {
     if hwnd_lv == 0 {
         return;
     }
+    let hwnd_header = unsafe { SendMessageW(hwnd_lv, LVM_GETHEADER, 0, 0) } as HWND;
     if high_contrast {
         const CLR_DEFAULT: LPARAM = 0xFF00_0000u32 as LPARAM;
         let empty = to_wide("");
         unsafe {
             let _ = SetWindowTheme(hwnd_lv, empty.as_ptr(), empty.as_ptr());
+            if hwnd_header != 0 {
+                let _ = SetWindowTheme(hwnd_header, empty.as_ptr(), empty.as_ptr());
+            }
             SendMessageW(hwnd_lv, LVM_SETBKCOLOR, 0, CLR_DEFAULT);
             SendMessageW(hwnd_lv, LVM_SETTEXTBKCOLOR, 0, CLR_DEFAULT);
             SendMessageW(hwnd_lv, LVM_SETTEXTCOLOR, 0, CLR_DEFAULT);
@@ -443,8 +494,16 @@ pub(crate) fn apply_listview_theme(hwnd_lv: HWND, high_contrast: bool, dark_mode
         } else {
             to_wide("Explorer")
         };
+        let header_theme = if dark_mode {
+            to_wide("DarkMode_ItemsView")
+        } else {
+            to_wide("Explorer")
+        };
         unsafe {
             let _ = SetWindowTheme(hwnd_lv, theme.as_ptr(), null());
+            if hwnd_header != 0 {
+                let _ = SetWindowTheme(hwnd_header, header_theme.as_ptr(), null());
+            }
             SendMessageW(hwnd_lv, LVM_SETBKCOLOR, 0, palette.surface_color as LPARAM);
             SendMessageW(
                 hwnd_lv,

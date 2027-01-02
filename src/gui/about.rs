@@ -6,7 +6,7 @@ use std::sync::Once;
 use super::ffi::*;
 use super::helpers::to_wide;
 use super::modal::{
-    ModalLoopOptions, ModalWindowSpec, handle_modal_theme_message, run_modal_window,
+    ModalLoopOptions, ModalWindowSpec, handle_modal_common_message, modal_runtime, run_modal_window,
 };
 
 const ABOUT_WINDOW_CLASS: &str = "AgyLauncherAboutDialogClass";
@@ -53,16 +53,14 @@ unsafe extern "system" fn about_wnd_proc(
 }
 
 fn mark_about_closed(hwnd: HWND) {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const AboutDialogState;
-    if !ptr.is_null() {
-        unsafe {
-            (*ptr).closed.set(true);
-        }
+    if let Some(rt) = unsafe { modal_runtime::<AboutDialogState>(hwnd) } {
+        rt.user_state.closed.set(true);
     }
 }
 
 fn handle_about_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
-    if let Some(res) = handle_modal_theme_message(hwnd, msg, w_param, l_param) {
+    if let Some(res) = handle_modal_common_message::<AboutDialogState>(hwnd, msg, w_param, l_param)
+    {
         return res;
     }
     match msg {
@@ -112,13 +110,13 @@ pub(crate) fn show_about_dialog(parent: HWND) {
             client_size_96: (ABOUT_CLIENT_W, ABOUT_CLIENT_H),
             resizable: false,
         },
-        |ctx, client_w, client_h| {
-            let margin = ctx.s(14);
-            let content_w = client_w - margin * 2;
-            let btn_h = ctx.s(32);
-            let ok_w = ctx.s(96);
-            let btn_y = client_h - margin - btn_h;
-            let info_h = (btn_y - margin - ctx.s(12)).max(ctx.s(84));
+        |ctx, client_w_96, client_h_96| {
+            let margin = 14;
+            let content_w = client_w_96 - margin * 2;
+            let btn_h = 32;
+            let ok_w = 96;
+            let btn_y = client_h_96 - margin - btn_h;
+            let info_h = (btn_y - margin - 12).max(84);
 
             let info_text = format_about_summary_text();
             let info_edit = ctx.create_child(
@@ -134,7 +132,7 @@ pub(crate) fn show_about_dialog(parent: HWND) {
                 "BUTTON",
                 "OK",
                 WS_TABSTOP | BS_DEFPUSHBUTTON,
-                (client_w - margin - ok_w, btn_y, ok_w, btn_h),
+                (client_w_96 - margin - ok_w, btn_y, ok_w, btn_h),
                 IDOK,
             );
             if info_edit != 0 {

@@ -37,6 +37,7 @@ pub(crate) struct PaintThemeSnapshot {
     pub tab_bg: HBRUSH,
     pub surface: HBRUSH,
     pub readonly_bg: HBRUSH,
+    pub border: HBRUSH,
     pub warn_bg: HBRUSH,
     pub danger_bg: HBRUSH,
     pub ok_bg: HBRUSH,
@@ -95,6 +96,7 @@ fn sync_paint_snapshot_resources(
     snap.tab_bg = brushes.tab_bg;
     snap.surface = brushes.surface;
     snap.readonly_bg = brushes.readonly_bg;
+    snap.border = brushes.border;
     snap.warn_bg = brushes.warn_bg;
     snap.danger_bg = brushes.danger_bg;
     snap.ok_bg = brushes.ok_bg;
@@ -273,7 +275,7 @@ fn handle_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LR
                 }
                 return 0;
             }
-            let busy_msg = with_state(|s| match (s.plugin_busy, s.maintenance_busy) {
+            let busy_msg = with_state(|s| match (s.plugin_op_busy, s.maintenance_busy) {
                 (true, true) => Some(
                     "プラグインおよび管理処理を実行中です。\nこのまま終了してもよろしいですか？",
                 ),
@@ -379,7 +381,7 @@ fn on_create(hwnd: HWND) {
     start_quota_fetch(hwnd, false);
 }
 
-fn should_refresh_theme_on_setting_change(w_param: WPARAM, l_param: LPARAM) -> bool {
+pub(super) fn should_refresh_theme_on_setting_change(w_param: WPARAM, l_param: LPARAM) -> bool {
     if w_param == SPI_SETHIGHCONTRAST as usize || l_param == 0 {
         return true;
     }
@@ -390,7 +392,7 @@ fn should_refresh_theme_on_setting_change(w_param: WPARAM, l_param: LPARAM) -> b
         || section.eq_ignore_ascii_case("Policy")
 }
 
-fn refresh_theme(hwnd: HWND) {
+pub(super) fn refresh_theme(hwnd: HWND) {
     let high_contrast = is_high_contrast();
     let dark_mode = is_dark_mode(high_contrast);
     let palette = ThemePalette::for_mode(dark_mode);
@@ -553,7 +555,11 @@ fn on_notify(hwnd: HWND, l_param: LPARAM) -> LRESULT {
 fn on_status_revert_timer(hwnd: HWND) {
     cancel_status_revert(hwnd);
     let updated = with_state_mut(|s| {
-        if s.is_any_operation_busy() || s.is_refreshing || s.status_tone == StatusTone::Error {
+        if s.is_any_operation_busy()
+            || s.plugin_list_loading
+            || s.is_refreshing
+            || s.status_tone == StatusTone::Error
+        {
             return None;
         }
         s.restore_persistent_status();
@@ -684,6 +690,17 @@ fn on_ctl_color_static(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) -> LRESULT 
             SetBkColor(hdc, palette.tab_bg_color);
         }
         return snap.tab_bg;
+    }
+
+    if ctrl == handles.remote_proj_edit
+        && unsafe { IsWindowEnabled(ctrl) } == 0
+        && snap.readonly_bg != 0
+    {
+        unsafe {
+            SetTextColor(hdc, palette.muted_text_color);
+            SetBkColor(hdc, palette.readonly_bg_color);
+        }
+        return snap.readonly_bg;
     }
 
     if handles.is_readonly_edit(ctrl) && snap.readonly_bg != 0 {

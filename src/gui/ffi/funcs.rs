@@ -25,6 +25,8 @@ unsafe extern "system" {
     pub(crate) fn DestroyWindow(hwnd: HWND) -> BOOL;
     pub(crate) fn EnableWindow(hwnd: HWND, bEnable: BOOL) -> BOOL;
     pub(crate) fn IsWindowEnabled(hwnd: HWND) -> BOOL;
+    pub(crate) fn IsWindowVisible(hwnd: HWND) -> BOOL;
+    pub(crate) fn IsChild(hWndParent: HWND, hWnd: HWND) -> BOOL;
     pub(crate) fn IsWindow(hwnd: HWND) -> BOOL;
     pub(crate) fn GetLastActivePopup(hWnd: HWND) -> HWND;
     pub(crate) fn GetClassNameW(hWnd: HWND, lpClassName: *mut u16, nMaxCount: i32) -> i32;
@@ -57,6 +59,8 @@ unsafe extern "system" {
     ) -> usize;
     pub(crate) fn KillTimer(hWnd: HWND, uIDEvent: usize) -> BOOL;
     pub(crate) fn FillRect(hDC: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
+    pub(crate) fn FrameRect(hDC: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
+    pub(crate) fn DrawFocusRect(hDC: HDC, lprc: *const RECT) -> BOOL;
     pub(crate) fn DrawTextW(
         hdc: HDC,
         lpchText: *const u16,
@@ -174,7 +178,11 @@ unsafe extern "system" {
 unsafe extern "system" {
     pub(crate) fn SetDefaultDllDirectories(DirectoryFlags: DWORD) -> BOOL;
     pub(crate) fn GetSystemDirectoryW(lpBuffer: *mut u16, uSize: UINT) -> UINT;
-    pub(crate) fn GetFileAttributesW(lpFileName: *const u16) -> DWORD;
+    pub(crate) fn FindFirstFileW(
+        lpFileName: *const u16,
+        lpFindFileData: *mut WIN32_FIND_DATAW,
+    ) -> HANDLE;
+    pub(crate) fn FindClose(hFindFile: HANDLE) -> BOOL;
     pub(crate) fn MultiByteToWideChar(
         CodePage: UINT,
         dwFlags: DWORD,

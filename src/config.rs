@@ -1,19 +1,20 @@
 use std::fmt::Write;
 use std::io::{Read, Write as IoWrite};
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::command::validate_workspace_str;
 use crate::gui::ffi::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, GetFileAttributesW,
-    INVALID_FILE_ATTRIBUTES, MoveFileExW,
+    FILE_ATTRIBUTE_REPARSE_POINT, FindClose, FindFirstFileW, INVALID_HANDLE_VALUE, MoveFileExW,
+    WIN32_FIND_DATAW,
 };
 use crate::gui::helpers::to_wide;
 
 const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
 const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+const IO_REPARSE_TAG_NAME_SURROGATE_BIT: u32 = 0x2000_0000;
 const MAX_WORKSPACE_HISTORY: usize = 10;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -90,10 +91,62 @@ pub(crate) fn resolve_data_paths_for_dir(exe_dir: Option<&Path>) -> DataPaths {
     }
 }
 
+fn is_name_surrogate_reparse_tag(tag: u32) -> bool {
+    (tag & IO_REPARSE_TAG_NAME_SURROGATE_BIT) != 0
+}
+
+fn to_find_first_wide(path: &Path) -> Vec<u16> {
+    let mut wide = to_wide(path.as_os_str());
+    // 末尾 NUL を除いた部分から末尾区切りを除去する（C:\ や \\?\C:\ は保護）
+    wide.pop();
+    while wide
+        .last()
+        .is_some_and(|&c| c == b'\\' as u16 || c == b'/' as u16)
+    {
+        let len = wide.len();
+        let is_drive_root = len == 3
+            && wide[1] == b':' as u16
+            && u8::try_from(wide[0]).is_ok_and(|b| b.is_ascii_alphabetic());
+        let is_verbatim_drive_root = len == 7
+            && wide[0] == b'\\' as u16
+            && wide[1] == b'\\' as u16
+            && (wide[2] == b'?' as u16 || wide[2] == b'.' as u16)
+            && wide[3] == b'\\' as u16
+            && u8::try_from(wide[4]).is_ok_and(|b| b.is_ascii_alphabetic())
+            && wide[5] == b':' as u16;
+        if is_drive_root || is_verbatim_drive_root {
+            break;
+        }
+        wide.pop();
+    }
+    wide.push(0);
+    wide
+}
+
 pub fn is_reparse_point(path: &Path) -> bool {
-    let wide = to_wide(path.as_os_str());
-    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
-    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+        return false;
+    }
+    if path.parent().is_none() {
+        return false;
+    }
+
+    let wide = to_find_first_wide(path);
+    let mut find_data = WIN32_FIND_DATAW::default();
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &raw mut find_data) };
+    if handle == INVALID_HANDLE_VALUE {
+        return true;
+    }
+    unsafe {
+        FindClose(handle);
+    }
+    is_name_surrogate_reparse_tag(find_data.dwReserved0)
 }
 
 pub fn has_reparse_point_in_ancestors(path: &Path) -> bool {
@@ -271,11 +324,14 @@ pub(crate) fn read_file_no_reparse_capped(path: &Path, max_bytes: usize) -> Opti
     if has_reparse_point_in_ancestors(path) {
         return None;
     }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .ok()?;
+    let sym_meta = std::fs::symlink_metadata(path).ok()?;
+    if !sym_meta.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut buf = Vec::new();
     let mut limited = file.take((max_bytes + 1) as u64);
     limited.read_to_end(&mut buf).ok()?;
@@ -487,5 +543,57 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_reparse_tag_classification_and_nonexistent_or_root_paths() {
+        // シンボリックリンク / NTFS ジャンクションは名前代理ビットが立つため拒否対象
+        assert!(is_name_surrogate_reparse_tag(0xA000_000C));
+        assert!(is_name_surrogate_reparse_tag(0xA000_0003));
+        // OneDrive ファイルオンデマンド等のクラウドタグは名前代理ビットが立たないため許可
+        assert!(!is_name_surrogate_reparse_tag(0x9000_001A));
+        assert!(!is_name_surrogate_reparse_tag(0x9000_301A));
+
+        // 不在パスやドライブルートは誤拒否しないこと
+        let missing = std::env::temp_dir().join(format!(
+            "agy_launcher_missing_reparse_{}.ini",
+            std::process::id()
+        ));
+        assert!(!is_reparse_point(&missing));
+        assert!(!is_reparse_point(Path::new(r"C:\")));
+    }
+
+    #[test]
+    fn test_real_ntfs_junction_is_rejected() {
+        let root =
+            std::env::temp_dir().join(format!("agy_launcher_junction_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real_dir = root.join("real_target");
+        let junction_dir = root.join("junction_link");
+        std::fs::create_dir_all(&real_dir).expect("create target dir");
+        std::fs::write(real_dir.join("agy-launcher.ini"), "last_model=test\n")
+            .expect("write target file");
+
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_dir.to_string_lossy(),
+                &real_dir.to_string_lossy(),
+            ])
+            .status()
+            .expect("run mklink /J");
+        assert!(status.success(), "mklink /J must succeed");
+
+        assert!(is_reparse_point(&junction_dir));
+        let via_junction = junction_dir.join("agy-launcher.ini");
+        assert!(has_reparse_point_in_ancestors(&via_junction));
+        assert_eq!(read_file_no_reparse_capped(&via_junction, 4096), None);
+        assert!(atomic_write_file(&via_junction, "blocked=1\n").is_err());
+
+        // ジャンクション自体を先に削除してからルートを清掃
+        let _ = std::fs::remove_dir(&junction_dir);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

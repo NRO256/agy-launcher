@@ -1,4 +1,7 @@
 fn parse_tz_offset_minutes(tz: &str) -> Option<i32> {
+    if !tz.is_ascii() {
+        return None;
+    }
     if tz.eq_ignore_ascii_case("Z") {
         return Some(0);
     }
@@ -8,11 +11,11 @@ fn parse_tz_offset_minutes(tz: &str) -> Option<i32> {
         b'-' => -1,
         _ => return None,
     };
-    let rest = &tz[1..];
+    let rest = tz.get(1..)?;
     let (hh_str, mm_str) = if rest.len() == 5 && rest.as_bytes()[2] == b':' {
-        (&rest[0..2], &rest[3..5])
+        (rest.get(0..2)?, rest.get(3..5)?)
     } else if rest.len() == 4 {
-        (&rest[0..2], &rest[2..4])
+        (rest.get(0..2)?, rest.get(2..4)?)
     } else {
         return None;
     };
@@ -72,6 +75,9 @@ fn shift_minutes(mut dt: UtcDateTime, delta_mins: i32) -> UtcDateTime {
 
 fn parse_iso_to_utc(reset_iso: &str) -> Option<UtcDateTime> {
     let trimmed = reset_iso.trim();
+    if !trimmed.is_ascii() {
+        return None;
+    }
     let bytes = trimmed.as_bytes();
     if bytes.len() < 17
         || bytes[4] != b'-'
@@ -94,7 +100,7 @@ fn parse_iso_to_utc(reset_iso: &str) -> Option<UtcDateTime> {
     }
 
     let mut second: u32 = 0;
-    let mut rest = &trimmed[16..];
+    let mut rest = trimmed.get(16..)?;
     if let Some(after_colon) = rest.strip_prefix(':') {
         let sec_str = after_colon.get(0..2)?;
         let sec: u32 = sec_str.parse().ok()?;
@@ -102,13 +108,13 @@ fn parse_iso_to_utc(reset_iso: &str) -> Option<UtcDateTime> {
             return None;
         }
         second = sec.min(59);
-        rest = &after_colon[2..];
+        rest = after_colon.get(2..)?;
         if let Some(after_dot) = rest.strip_prefix('.') {
             let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
             if frac_len == 0 {
                 return None;
             }
-            rest = &after_dot[frac_len..];
+            rest = after_dot.get(frac_len..)?;
         }
     }
 
@@ -184,5 +190,21 @@ fn days_in_month(year: u32, month: u32) -> u32 {
             if is_leap { 29 } else { 28 }
         }
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_multibyte_tz_offset_without_panic() {
+        assert_eq!(parse_tz_offset_minutes("+あa"), None);
+        assert_eq!(parse_tz_offset_minutes("-あ:a"), None);
+        assert_eq!(parse_iso_to_utc("2026-04-12T10:00:00+あa"), None);
+        assert_eq!(format_reset_jst_short("2026-04-12T10:00:00+あa"), None);
+        assert_eq!(parse_tz_offset_minutes("+09:00"), Some(540));
+        assert_eq!(parse_tz_offset_minutes("-0530"), Some(-330));
+        assert_eq!(parse_tz_offset_minutes("Z"), Some(0));
     }
 }

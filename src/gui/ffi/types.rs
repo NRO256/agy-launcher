@@ -427,6 +427,44 @@ pub(crate) struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+pub(crate) struct FILETIME {
+    pub dwLowDateTime: DWORD,
+    pub dwHighDateTime: DWORD,
+}
+
+#[repr(C)]
+pub(crate) struct WIN32_FIND_DATAW {
+    pub dwFileAttributes: DWORD,
+    pub ftCreationTime: FILETIME,
+    pub ftLastAccessTime: FILETIME,
+    pub ftLastWriteTime: FILETIME,
+    pub nFileSizeHigh: DWORD,
+    pub nFileSizeLow: DWORD,
+    pub dwReserved0: DWORD,
+    pub dwReserved1: DWORD,
+    pub cFileName: [u16; 260],
+    pub cAlternateFileName: [u16; 14],
+}
+
+impl Default for WIN32_FIND_DATAW {
+    fn default() -> Self {
+        Self {
+            dwFileAttributes: 0,
+            ftCreationTime: FILETIME::default(),
+            ftLastAccessTime: FILETIME::default(),
+            ftLastWriteTime: FILETIME::default(),
+            nFileSizeHigh: 0,
+            nFileSizeLow: 0,
+            dwReserved0: 0,
+            dwReserved1: 0,
+            cFileName: [0; 260],
+            cAlternateFileName: [0; 14],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct SYSTEMTIME {
     pub wYear: u16,
     pub wMonth: u16,
@@ -509,4 +547,14 @@ pub(crate) struct IShellItemVtbl {
         sigdnName: DWORD,
         ppszName: *mut *mut u16,
     ) -> i32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WIN32_FIND_DATAW;
+
+    #[test]
+    fn win32_find_dataw_size_matches_win32_abi() {
+        assert_eq!(std::mem::size_of::<WIN32_FIND_DATAW>(), 592);
+    }
 }

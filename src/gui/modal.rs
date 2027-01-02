@@ -1,4 +1,5 @@
-use std::ptr::null_mut;
+use std::cell::{Cell, RefCell};
+use std::ptr::{null, null_mut};
 
 use super::controls::is_combo_dropped;
 use super::ffi::*;
@@ -7,10 +8,13 @@ use super::helpers::{
 };
 use super::is_key_down;
 use super::theme::{
-    ThemePalette, apply_control_theme, apply_window_dwm_attributes, create_ui_font, is_dark_mode,
-    is_high_contrast,
+    ThemePalette, apply_combobox_theme, apply_control_theme, apply_window_dwm_attributes,
+    create_ui_font, is_dark_mode, is_high_contrast,
 };
-use super::wndproc::{APP_STATE, WM_APP_FLUSH_PENDING_DIALOGS, get_paint_snapshot};
+use super::wndproc::{
+    APP_STATE, WM_APP_FLUSH_PENDING_DIALOGS, get_paint_snapshot, refresh_theme,
+    should_refresh_theme_on_setting_change,
+};
 
 pub(crate) fn is_main_window(hwnd: HWND) -> bool {
     hwnd != 0
@@ -75,27 +79,46 @@ impl Drop for ModalOpenGuard {
     }
 }
 
-pub(crate) struct ModalCtx {
+pub(crate) type ModalChildDip = (HWND, (i32, i32, i32, i32));
+
+pub(crate) struct ModalRuntime<S> {
+    pub user_state: S,
+    pub parent: HWND,
+    pub font: Cell<HFONT>,
+    pub resizable: bool,
+    pub children_dip: RefCell<Vec<ModalChildDip>>,
+}
+
+/// # Safety
+/// `hwnd` must be a modal window created by `run_modal_window::<S, ...>` while `ModalRuntime<S>` is alive.
+pub(crate) unsafe fn modal_runtime<'a, S>(hwnd: HWND) -> Option<&'a ModalRuntime<S>> {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ModalRuntime<S>;
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { &*ptr })
+    }
+}
+
+pub(crate) struct ModalCtx<'a> {
     pub parent: HWND,
     pub h_inst: HINSTANCE,
     pub font: HFONT,
     pub dpi: u32,
     pub high_contrast: bool,
     pub dark_mode: bool,
+    children_dip: &'a RefCell<Vec<ModalChildDip>>,
 }
 
-impl ModalCtx {
-    pub fn s(&self, px_at_96: i32) -> i32 {
-        scale_dpi(px_at_96, self.dpi)
-    }
-
+impl ModalCtx<'_> {
+    /// 96-DPI 論理座標（DIP）で子コントロールを生成し、DPI 変更時の再配置用に記録する。
     pub fn create_child(
         &self,
         ex_style: DWORD,
         class_name: &str,
         text: &str,
         style: DWORD,
-        rect: (i32, i32, i32, i32),
+        rect_96: (i32, i32, i32, i32),
         id: usize,
     ) -> HWND {
         let cls = to_wide(class_name);
@@ -106,10 +129,10 @@ impl ModalCtx {
                 cls.as_ptr(),
                 txt.as_ptr(),
                 WS_CHILD | WS_VISIBLE | style,
-                rect.0,
-                rect.1,
-                rect.2,
-                rect.3,
+                scale_dpi(rect_96.0, self.dpi),
+                scale_dpi(rect_96.1, self.dpi),
+                scale_dpi(rect_96.2, self.dpi),
+                scale_dpi(rect_96.3, self.dpi),
                 self.parent,
                 id as HMENU,
                 self.h_inst,
@@ -122,20 +145,161 @@ impl ModalCtx {
                     SendMessageW(child, WM_SETFONT, self.font as WPARAM, 1);
                 }
             }
-            if !class_name.eq_ignore_ascii_case("STATIC") {
+            if class_name.eq_ignore_ascii_case("COMBOBOX") {
+                apply_combobox_theme(child, self.high_contrast, self.dark_mode);
+            } else if !class_name.eq_ignore_ascii_case("STATIC") {
                 apply_control_theme(child, self.high_contrast, self.dark_mode);
             }
+            self.children_dip.borrow_mut().push((child, rect_96));
         }
         child
     }
 }
 
-pub(crate) fn handle_modal_theme_message(
+fn apply_modal_child_theme(child: HWND, high_contrast: bool, dark_mode: bool) {
+    if child == 0 {
+        return;
+    }
+    let mut cls = [0u16; 32];
+    let len = unsafe { GetClassNameW(child, cls.as_mut_ptr(), cls.len() as i32) };
+    if len <= 0 {
+        return;
+    }
+    let name = String::from_utf16_lossy(&cls[..(len as usize).min(cls.len())]);
+    if name.eq_ignore_ascii_case("ComboBox") {
+        apply_combobox_theme(child, high_contrast, dark_mode);
+    } else if !name.eq_ignore_ascii_case("Static") {
+        apply_control_theme(child, high_contrast, dark_mode);
+    }
+}
+
+fn on_modal_dpi_changed<S>(hwnd: HWND, w_param: WPARAM, l_param: LPARAM) {
+    if l_param == 0 {
+        return;
+    }
+    let Some(rt) = (unsafe { modal_runtime::<S>(hwnd) }) else {
+        return;
+    };
+    let raw_dpi = (w_param & 0xFFFF) as u32;
+    let new_dpi = if raw_dpi == 0 { 96 } else { raw_dpi };
+    let new_font = create_ui_font(new_dpi);
+    let old_font = if new_font != 0 {
+        rt.font.replace(new_font)
+    } else {
+        0
+    };
+    let active_font = rt.font.get();
+
+    // 先に全子コントロールへ新フォントを適用してから再配置する（CBS_DROPDOWN 高さ追従のため）
+    if active_font != 0 {
+        for &(child, _) in rt.children_dip.borrow().iter() {
+            if child != 0 {
+                unsafe {
+                    SendMessageW(child, WM_SETFONT, active_font as WPARAM, 0);
+                }
+            }
+        }
+    }
+
+    let suggested = unsafe { *(l_param as *const RECT) };
+    unsafe {
+        MoveWindow(
+            hwnd,
+            suggested.left,
+            suggested.top,
+            suggested.right - suggested.left,
+            suggested.bottom - suggested.top,
+            1,
+        );
+    }
+
+    if !rt.resizable {
+        for &(child, (x, y, w, h)) in rt.children_dip.borrow().iter() {
+            if child != 0 {
+                unsafe {
+                    MoveWindow(
+                        child,
+                        scale_dpi(x, new_dpi),
+                        scale_dpi(y, new_dpi),
+                        scale_dpi(w, new_dpi),
+                        scale_dpi(h, new_dpi),
+                        1,
+                    );
+                }
+            }
+        }
+    }
+
+    unsafe {
+        RedrawWindow(
+            hwnd,
+            null(),
+            0,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+        if old_font != 0 {
+            DeleteObject(old_font);
+        }
+    }
+}
+
+fn on_modal_theme_changed<S>(hwnd: HWND) {
+    let Some(rt) = (unsafe { modal_runtime::<S>(hwnd) }) else {
+        return;
+    };
+    // まず親ウィンドウのテーマと PAINT_SNAPSHOT ブラシを最新化してからモーダル側を更新する
+    if rt.parent != 0 && unsafe { IsWindow(rt.parent) } != 0 {
+        refresh_theme(rt.parent);
+    }
+    let high_contrast = is_high_contrast();
+    let dark_mode = is_dark_mode(high_contrast);
+    apply_window_dwm_attributes(hwnd, dark_mode);
+    for &(child, _) in rt.children_dip.borrow().iter() {
+        apply_modal_child_theme(child, high_contrast, dark_mode);
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        RedrawWindow(
+            hwnd,
+            null(),
+            0,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+    }
+}
+
+pub(crate) fn handle_modal_common_message<S>(
     hwnd: HWND,
     msg: UINT,
     w_param: WPARAM,
-    _l_param: LPARAM,
+    l_param: LPARAM,
 ) -> Option<LRESULT> {
+    match msg {
+        WM_DPICHANGED => {
+            on_modal_dpi_changed::<S>(hwnd, w_param, l_param);
+            return Some(0);
+        }
+        WM_SYSCOLORCHANGE => {
+            on_modal_theme_changed::<S>(hwnd);
+            return Some(0);
+        }
+        WM_SETTINGCHANGE => {
+            if should_refresh_theme_on_setting_change(w_param, l_param) {
+                on_modal_theme_changed::<S>(hwnd);
+            }
+            return Some(0);
+        }
+        _ => {}
+    }
+
     let snap = get_paint_snapshot();
     if snap.high_contrast {
         return None;
@@ -157,11 +321,11 @@ pub(crate) fn handle_modal_theme_message(
         }
         WM_CTLCOLORSTATIC => {
             let hdc = w_param as HDC;
-            let ctrl = _l_param as HWND;
+            let ctrl = l_param as HWND;
             let mut is_edit = false;
             if ctrl != 0 {
                 // EDIT (ES_READONLY) は WM_CTLCOLORSTATIC で来るため、クラス名とスタイルで判定する
-                let style = unsafe { GetWindowLongPtrW(ctrl, -16) } as DWORD;
+                let style = unsafe { GetWindowLongPtrW(ctrl, GWL_STYLE) } as DWORD;
                 if (style & ES_READONLY) != 0 {
                     let mut cls = [0u16; 16];
                     let len = unsafe { GetClassNameW(ctrl, cls.as_mut_ptr(), cls.len() as i32) };
@@ -256,7 +420,7 @@ pub(crate) fn run_modal_window<S, B, C, E, R>(
     extract_result: E,
 ) -> Option<R>
 where
-    B: FnOnce(&ModalCtx, i32, i32) -> (S, ModalLoopOptions),
+    B: FnOnce(&ModalCtx<'_>, i32, i32) -> (S, ModalLoopOptions),
     C: Fn(&S) -> bool,
     E: FnOnce(S) -> R,
 {
@@ -319,18 +483,30 @@ where
     apply_window_dwm_attributes(dlg, dark_mode);
 
     let h_font = create_ui_font(dpi);
-    let ctx = ModalCtx {
-        parent: dlg,
-        h_inst,
-        font: h_font,
-        dpi,
-        high_contrast,
-        dark_mode,
+    let children_dip = RefCell::new(Vec::new());
+    let (user_state, opts) = {
+        let ctx = ModalCtx {
+            parent: dlg,
+            h_inst,
+            font: h_font,
+            dpi,
+            high_contrast,
+            dark_mode,
+            children_dip: &children_dip,
+        };
+        build(&ctx, client_size_96.0, client_size_96.1)
     };
-    let (state, opts) = build(&ctx, client_w, client_h);
+
+    let runtime = ModalRuntime {
+        user_state,
+        parent,
+        font: Cell::new(h_font),
+        resizable,
+        children_dip,
+    };
 
     unsafe {
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&raw const state) as isize);
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&raw const runtime) as isize);
         if parent != 0 {
             EnableWindow(parent, 0);
         }
@@ -343,7 +519,7 @@ where
 
     let mut msg = MSG::default();
     let mut quit_code: Option<i32> = None;
-    while !is_closed(&state) {
+    while !is_closed(&runtime.user_state) {
         let ret = unsafe { GetMessageW(&raw mut msg, 0, 0, 0) };
         if ret == 0 {
             quit_code = Some(msg.wParam as i32);
@@ -423,18 +599,29 @@ where
         }
         SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
         DestroyWindow(dlg);
-        if h_font != 0 {
-            DeleteObject(h_font);
+        let active_font = runtime.font.replace(0);
+        if active_font != 0 {
+            DeleteObject(active_font);
         }
         if parent != 0 && IsWindow(parent) != 0 {
             SetForegroundWindow(parent);
-        }
-        if prev_focus != 0 && IsWindow(prev_focus) != 0 {
-            SetFocus(prev_focus);
+            if prev_focus != 0
+                && IsWindow(prev_focus) != 0
+                && IsChild(parent, prev_focus) != 0
+                && IsWindowVisible(prev_focus) != 0
+                && IsWindowEnabled(prev_focus) != 0
+            {
+                SetFocus(prev_focus);
+            } else {
+                let fallback = GetNextDlgTabItem(parent, 0, 0);
+                if fallback != 0 {
+                    SetFocus(fallback);
+                }
+            }
         }
     }
 
-    let result = extract_result(state);
+    let result = extract_result(runtime.user_state);
     drop(modal_guard);
 
     if let Some(code) = quit_code {

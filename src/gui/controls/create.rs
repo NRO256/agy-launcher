@@ -4,6 +4,11 @@ use crate::app::ActiveTab;
 
 use super::super::ffi::*;
 use super::super::helpers::to_wide;
+use super::dark_draw::{
+    DISABLED_CHECKBOX_DARK_SUBCLASS_ID, DISABLED_STATIC_DARK_SUBCLASS_ID,
+    LISTVIEW_HEADER_DARK_SUBCLASS_ID, disabled_checkbox_dark_subclass_proc,
+    disabled_static_dark_subclass_proc, listview_header_dark_subclass_proc,
+};
 use super::dark_tab::{TAB_DARK_SUBCLASS_ID, tab_dark_subclass_proc};
 use super::*;
 
@@ -424,6 +429,45 @@ pub(crate) fn create_controls(parent: HWND, h_inst: HINSTANCE) -> ControlHandles
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
+        }
+        if handles.plugin_listview != 0 {
+            SetWindowSubclass(
+                handles.plugin_listview,
+                listview_header_dark_subclass_proc,
+                LISTVIEW_HEADER_DARK_SUBCLASS_ID,
+                0,
+            );
+        }
+        for label_hwnd in [
+            handles.remote_proj_label,
+            handles.model_label,
+            handles.effort_label,
+            handles.mode_label,
+        ] {
+            if label_hwnd != 0 {
+                SetWindowSubclass(
+                    label_hwnd,
+                    disabled_static_dark_subclass_proc,
+                    DISABLED_STATIC_DARK_SUBCLASS_ID,
+                    0,
+                );
+            }
+        }
+        for chk_hwnd in [
+            handles.remote_agent_chk,
+            handles.continue_chk,
+            handles.remote_ctrl_chk,
+            handles.sandbox_chk,
+            handles.skip_perm_chk,
+        ] {
+            if chk_hwnd != 0 {
+                SetWindowSubclass(
+                    chk_hwnd,
+                    disabled_checkbox_dark_subclass_proc,
+                    DISABLED_CHECKBOX_DARK_SUBCLASS_ID,
+                    0,
+                );
+            }
         }
         SendMessageW(handles.quota_edit, EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
         SendMessageW(handles.preview_edit, EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);

@@ -42,13 +42,15 @@ jobs:
 
       - name: Package release archive
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           New-Item -ItemType Directory -Path agy-launcher -Force | Out-Null
           Copy-Item target/release/agy-launcher.exe agy-launcher/
           Copy-Item README.md agy-launcher/
           Copy-Item README.txt agy-launcher/
           Copy-Item LICENSE agy-launcher/
-          $zipName = "agy-launcher-${{ github.ref_name }}-win-x64.zip"
+          $zipName = "agy-launcher-$($env:RELEASE_TAG)-win-x64.zip"
           Compress-Archive -Path agy-launcher -DestinationPath $zipName
           $hash = (Get-FileHash -Path $zipName -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $zipName" | Set-Content -Path SHA256SUMS.txt -Encoding ascii

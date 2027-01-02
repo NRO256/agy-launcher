@@ -137,7 +137,8 @@ pub struct AppState {
     pub active_tab: ActiveTab,
     pub plugin_list_state: PluginListState,
     pub selected_plugin_name: Option<String>,
-    pub plugin_busy: bool,
+    pub plugin_list_loading: bool,
+    pub plugin_op_busy: bool,
     pub plugin_detail_text: String,
     pub plugin_loaded_once: bool,
     pub last_validate_report: Option<PluginValidateReport>,
@@ -182,7 +183,8 @@ impl AppState {
             active_tab: ActiveTab::Launch,
             plugin_list_state: PluginListState::Idle,
             selected_plugin_name: None,
-            plugin_busy: false,
+            plugin_list_loading: false,
+            plugin_op_busy: false,
             plugin_detail_text: "プラグインを選択すると詳細が表示されます。".to_string(),
             plugin_loaded_once: false,
             last_validate_report: None,
@@ -657,8 +659,18 @@ impl AppState {
         self.last_maintenance_result = None;
     }
 
+    pub fn is_plugin_busy(&self) -> bool {
+        self.plugin_list_loading || self.plugin_op_busy
+    }
+
     pub fn is_any_operation_busy(&self) -> bool {
-        self.plugin_busy || self.maintenance_busy
+        self.plugin_op_busy || self.maintenance_busy
+    }
+
+    pub fn clear_validate_report(&mut self) {
+        if self.last_validate_report.take().is_some() {
+            self.refresh_plugin_detail_text();
+        }
     }
 
     pub fn push_pending_dialog(&mut self, dialog: PendingDialog) {
@@ -1007,5 +1019,36 @@ mod tests {
             .build_copy_command("C:\\Antigravity")
             .expect("hub cmd");
         assert!(hub_cmd.starts_with("agy --hub --model "));
+    }
+
+    #[test]
+    fn test_plugin_list_loading_separated_from_op_busy_and_clears_validate_report() {
+        let mut state = AppState::new(AppConfig::default(), Catalog::fallback(), test_paths());
+        assert!(!state.is_plugin_busy());
+        assert!(!state.is_any_operation_busy());
+
+        // 一覧取得中は UI ボタン排他は有効だが終了確認対象（is_any_operation_busy）にはならない
+        state.plugin_list_loading = true;
+        assert!(state.is_plugin_busy());
+        assert!(!state.is_any_operation_busy());
+
+        // 破壊的操作中は双方 true
+        state.plugin_list_loading = false;
+        state.plugin_op_busy = true;
+        assert!(state.is_plugin_busy());
+        assert!(state.is_any_operation_busy());
+
+        // 古い検証結果のクリア
+        state.last_validate_report = Some(PluginValidateReport {
+            dir: r"C:\plugins\sample".to_string(),
+            manifest: Some("plugin.json".to_string()),
+            name: Some("sample".to_string()),
+            agent_plugins_spec: true,
+            components: crate::plugin::PluginComponentCounts::default(),
+            findings: Vec::new(),
+        });
+        assert!(state.last_validate_report.is_some());
+        state.clear_validate_report();
+        assert!(state.last_validate_report.is_none());
     }
 }

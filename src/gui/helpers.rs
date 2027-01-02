@@ -17,7 +17,7 @@ fn acquire_main_modal_guard(hwnd: HWND) -> Option<ModalOpenGuard> {
 }
 
 pub(crate) fn is_allowed_external_url(url: &str) -> bool {
-    url.starts_with("https://")
+    crate::command::is_valid_url(url, false)
 }
 
 pub(crate) fn to_wide<S: AsRef<OsStr>>(s: S) -> Vec<u16> {
@@ -449,8 +449,13 @@ mod tests {
     fn test_is_allowed_external_url() {
         assert!(is_allowed_external_url("https://nro256.github.io/portal/"));
         assert!(is_allowed_external_url(
-            "https://github.com/NRO256/agy-launcher/releases"
+            "HTTPS://github.com/NRO256/agy-launcher/releases"
         ));
+        assert!(!is_allowed_external_url("https:///"));
+        assert!(!is_allowed_external_url("https://:443/path"));
+        assert!(!is_allowed_external_url("https://example.com/a b"));
+        assert!(!is_allowed_external_url("https://example.com/\"x\""));
+        assert!(!is_allowed_external_url("https://example.com/\n"));
         assert!(!is_allowed_external_url("http://example.com"));
         assert!(!is_allowed_external_url("file:///C:/Windows/win.ini"));
         assert!(!is_allowed_external_url("javascript:alert(1)"));

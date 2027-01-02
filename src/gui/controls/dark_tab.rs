@@ -1,5 +1,5 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
 use super::super::ffi::*;
 use super::super::helpers::{get_window_dpi, scale_dpi};
@@ -28,6 +28,12 @@ pub(super) unsafe extern "system" fn tab_dark_subclass_proc(
             return None;
         }
         match msg {
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                unsafe {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                None
+            }
             WM_ERASEBKGND => Some(1),
             WM_PAINT => {
                 paint_dark_tab_control(hwnd, snap);
@@ -157,6 +163,23 @@ fn paint_dark_tab_control(hwnd: HWND, snap: PaintThemeSnapshot) {
                     &raw mut text_rc,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
+            }
+
+            if is_sel && GetFocus() == hwnd {
+                let pad_x = scale_dpi(3, dpi).max(2);
+                let pad_top = scale_dpi(4, dpi).max(3);
+                let pad_bottom = scale_dpi(3, dpi).max(2);
+                let focus_rc = RECT {
+                    left: draw_rc.left + pad_x,
+                    top: draw_rc.top + pad_top,
+                    right: draw_rc.right - pad_x,
+                    bottom: draw_rc.bottom - pad_bottom,
+                };
+                if focus_rc.right > focus_rc.left && focus_rc.bottom > focus_rc.top {
+                    SetBkColor(hdc, palette.tab_bg_color);
+                    SetTextColor(hdc, palette.text_color);
+                    DrawFocusRect(hdc, &raw const focus_rc);
+                }
             }
         }
 

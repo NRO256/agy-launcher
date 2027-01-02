@@ -149,6 +149,24 @@ pub fn resolve_workspace_path_input(raw: &str) -> Option<String> {
     None
 }
 
+pub(crate) fn is_valid_url(url: &str, allow_http: bool) -> bool {
+    if url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '"')
+    {
+        return false;
+    }
+    let rest = if url.len() >= 8 && url.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
+        &url[8..]
+    } else if allow_http && url.len() >= 7 && url.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+        &url[7..]
+    } else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty() && !host.starts_with(':')
+}
+
 pub fn validate_workspace_str(workspace: &str) -> Result<&str, String> {
     let mut trimmed = workspace.trim();
     if let Some(inner) = trimmed
@@ -159,6 +177,9 @@ pub fn validate_workspace_str(workspace: &str) -> Result<&str, String> {
     }
     if trimmed.is_empty() {
         return Err("ワークスペースのパスが入力されていません。".to_string());
+    }
+    if trimmed.contains('"') {
+        return Err("ワークスペースのパスに不正な引用符が含まれています。".to_string());
     }
     if trimmed.chars().any(|c| c.is_control()) {
         return Err("ワークスペースのパスに不正な制御文字が含まれています。".to_string());
@@ -572,9 +593,21 @@ mod tests {
             r"\\server\share\sub"
         );
         assert!(validate_workspace_str(r#"  ""  "#).is_err());
+        assert!(validate_workspace_str(r#"C:\Work\"bad"#).is_err());
+        assert!(validate_workspace_str(r#""C:\Work\"bad""#).is_err());
         assert!(validate_workspace_str("C:\\Work\\bad\tpath").is_err());
         assert!(validate_workspace_str("C:\\Work\\bad\x07bell").is_err());
         assert!(validate_workspace_str("C:\\Work\\bad\x1besc").is_err());
         assert!(validate_workspace_str("C:\\Work\\bad\x7fdel").is_err());
+
+        assert!(is_valid_url("https://example.com/path/", false));
+        assert!(is_valid_url("HTTPS://EXAMPLE.COM/path/", false));
+        assert!(is_valid_url("HTTP://example.com/repo/", true));
+        assert!(!is_valid_url("http://example.com/repo/", false));
+        assert!(!is_valid_url("https:///", false));
+        assert!(!is_valid_url("https://:8080/a", false));
+        assert!(!is_valid_url("https://example.com/a b", false));
+        assert!(!is_valid_url("https://example.com/a\"b", false));
+        assert!(!is_valid_url("https://example.com/\n", false));
     }
 }

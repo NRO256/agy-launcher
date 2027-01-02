@@ -12,7 +12,8 @@ use super::helpers::{
     pick_folder_dialog_with_title, scale_dpi, set_window_text, show_error_dialog, to_wide,
 };
 use super::modal::{
-    ModalCtx, ModalLoopOptions, ModalWindowSpec, handle_modal_theme_message, run_modal_window,
+    ModalCtx, ModalLoopOptions, ModalWindowSpec, handle_modal_common_message, modal_runtime,
+    run_modal_window,
 };
 use super::uia_notify::announce_uia;
 
@@ -101,73 +102,67 @@ fn layout_validate_modal(hwnd: HWND, st: &ModalDialogState, cw: i32, ch: i32) {
 }
 
 fn handle_modal_message(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
-    if let Some(res) = handle_modal_theme_message(hwnd, msg, w_param, l_param) {
+    if let Some(res) = handle_modal_common_message::<ModalDialogState>(hwnd, msg, w_param, l_param)
+    {
         return res;
     }
     match msg {
         DM_GETDEFID => (DC_HASDEFID << 16) | (IDOK as LRESULT),
         WM_GETMINMAXINFO => {
-            if l_param != 0 {
-                let ptr =
-                    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ModalDialogState;
-                if !ptr.is_null() && matches!(unsafe { (*ptr).kind }, ModalKind::ValidateResult) {
-                    let dpi = get_window_dpi(hwnd);
-                    let mut min_rc = RECT {
-                        left: 0,
-                        top: 0,
-                        right: scale_dpi(460, dpi),
-                        bottom: scale_dpi(280, dpi),
-                    };
-                    let style = WS_POPUP
-                        | WS_CAPTION
-                        | WS_SYSMENU
-                        | WS_THICKFRAME
-                        | WS_MAXIMIZEBOX
-                        | WS_CLIPCHILDREN;
-                    unsafe {
-                        AdjustWindowRectExForDpi(&raw mut min_rc, style, 0, 0, dpi);
-                        let mmi = &mut *(l_param as *mut MINMAXINFO);
-                        mmi.ptMinTrackSize.x = min_rc.right - min_rc.left;
-                        mmi.ptMinTrackSize.y = min_rc.bottom - min_rc.top;
-                    }
+            if l_param != 0
+                && let Some(rt) = (unsafe { modal_runtime::<ModalDialogState>(hwnd) })
+                && matches!(rt.user_state.kind, ModalKind::ValidateResult)
+            {
+                let dpi = get_window_dpi(hwnd);
+                let mut min_rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: scale_dpi(460, dpi),
+                    bottom: scale_dpi(280, dpi),
+                };
+                let style = WS_POPUP
+                    | WS_CAPTION
+                    | WS_SYSMENU
+                    | WS_THICKFRAME
+                    | WS_MAXIMIZEBOX
+                    | WS_CLIPCHILDREN;
+                unsafe {
+                    AdjustWindowRectExForDpi(&raw mut min_rc, style, 0, 0, dpi);
+                    let mmi = &mut *(l_param as *mut MINMAXINFO);
+                    mmi.ptMinTrackSize.x = min_rc.right - min_rc.left;
+                    mmi.ptMinTrackSize.y = min_rc.bottom - min_rc.top;
                 }
             }
             0
         }
         WM_SIZE => {
-            if w_param != SIZE_MINIMIZED {
-                let ptr =
-                    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ModalDialogState;
-                if !ptr.is_null() {
-                    let st = unsafe { &*ptr };
-                    if matches!(st.kind, ModalKind::ValidateResult) {
-                        let cw = (l_param & 0xFFFF) as i16 as i32;
-                        let ch = ((l_param >> 16) & 0xFFFF) as i16 as i32;
-                        if cw > 0 && ch > 0 {
-                            layout_validate_modal(hwnd, st, cw, ch);
-                        }
+            if w_param != SIZE_MINIMIZED
+                && let Some(rt) = (unsafe { modal_runtime::<ModalDialogState>(hwnd) })
+            {
+                let st = &rt.user_state;
+                if matches!(st.kind, ModalKind::ValidateResult) {
+                    let cw = (l_param & 0xFFFF) as i16 as i32;
+                    let ch = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+                    if cw > 0 && ch > 0 {
+                        layout_validate_modal(hwnd, st, cw, ch);
                     }
                 }
             }
             0
         }
         WM_CLOSE => {
-            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ModalDialogState;
-            if !ptr.is_null() {
-                unsafe {
-                    (*ptr).closed.set(true);
-                }
+            if let Some(rt) = unsafe { modal_runtime::<ModalDialogState>(hwnd) } {
+                rt.user_state.closed.set(true);
             }
             0
         }
         WM_COMMAND => {
             let ctrl_id = w_param & 0xFFFF;
             let notify = ((w_param >> 16) & 0xFFFF) as u16;
-            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ModalDialogState;
-            if ptr.is_null() {
+            let Some(rt) = (unsafe { modal_runtime::<ModalDialogState>(hwnd) }) else {
                 return 0;
-            }
-            let st = unsafe { &*ptr };
+            };
+            let st = &rt.user_state;
             match (ctrl_id, notify) {
                 (IDC_MODAL_BROWSE, BN_CLICKED) => {
                     let current = get_window_text(st.input_hwnd);
@@ -285,7 +280,7 @@ fn run_plugin_modal<F>(
     build_controls: F,
 ) -> Option<String>
 where
-    F: FnOnce(&ModalCtx, i32, i32) -> (HWND, HWND, HWND, HWND, HWND),
+    F: FnOnce(&ModalCtx<'_>, i32, i32) -> (HWND, HWND, HWND, HWND, HWND),
 {
     let class_w = ensure_modal_class();
     run_modal_window(
@@ -352,17 +347,17 @@ pub(crate) fn show_install_plugin_dialog(
         (560, 148),
         false,
         String::new(),
-        |ctx, cw, _ch| {
-            let margin = ctx.s(14);
-            let content_w = cw - margin * 2;
-            let browse_w = ctx.s(124);
-            let gap = ctx.s(8);
+        |ctx, cw_96, _ch_96| {
+            let margin = 14;
+            let content_w = cw_96 - margin * 2;
+            let browse_w = 124;
+            let gap = 8;
             let edit_w = content_w - browse_w - gap;
-            let label_h = ctx.s(22);
-            let ctrl_h = ctx.s(28);
-            let btn_w = ctx.s(132);
-            let cancel_w = ctx.s(112);
-            let btn_h = ctx.s(32);
+            let label_h = 22;
+            let ctrl_h = 28;
+            let btn_w = 132;
+            let cancel_w = 112;
+            let btn_h = 32;
 
             let _lbl = ctx.create_child(
                 0,
@@ -372,7 +367,7 @@ pub(crate) fn show_install_plugin_dialog(
                 (margin, margin, content_w, label_h),
                 0,
             );
-            let row_y = margin + label_h + ctx.s(4);
+            let row_y = margin + label_h + 4;
             let input_edit = ctx.create_child(
                 0,
                 "EDIT",
@@ -390,13 +385,13 @@ pub(crate) fn show_install_plugin_dialog(
                 IDC_MODAL_BROWSE,
             );
 
-            let btn_y = row_y + ctrl_h + ctx.s(18);
+            let btn_y = row_y + ctrl_h + 18;
             let _ok = ctx.create_child(
                 0,
                 "BUTTON",
                 "インストール(&I)",
                 WS_TABSTOP | BS_DEFPUSHBUTTON,
-                (cw - margin - cancel_w - gap - btn_w, btn_y, btn_w, btn_h),
+                (cw_96 - margin - cancel_w - gap - btn_w, btn_y, btn_w, btn_h),
                 IDOK,
             );
             let _cancel = ctx.create_child(
@@ -404,7 +399,7 @@ pub(crate) fn show_install_plugin_dialog(
                 "BUTTON",
                 "キャンセル(&C)",
                 WS_TABSTOP | BS_PUSHBUTTON,
-                (cw - margin - cancel_w, btn_y, cancel_w, btn_h),
+                (cw_96 - margin - cancel_w, btn_y, cancel_w, btn_h),
                 IDCANCEL,
             );
             unsafe {
@@ -423,17 +418,17 @@ pub(crate) fn show_import_plugin_dialog(parent: HWND) -> Option<String> {
         (540, 148),
         false,
         String::new(),
-        |ctx, cw, _ch| {
-            let margin = ctx.s(14);
-            let content_w = cw - margin * 2;
-            let browse_w = ctx.s(124);
-            let gap = ctx.s(8);
+        |ctx, cw_96, _ch_96| {
+            let margin = 14;
+            let content_w = cw_96 - margin * 2;
+            let browse_w = 124;
+            let gap = 8;
             let combo_w = content_w - browse_w - gap;
-            let label_h = ctx.s(22);
-            let ctrl_h = ctx.s(28);
-            let btn_w = ctx.s(132);
-            let cancel_w = ctx.s(112);
-            let btn_h = ctx.s(32);
+            let label_h = 22;
+            let ctrl_h = 28;
+            let btn_w = 132;
+            let cancel_w = 112;
+            let btn_h = 32;
 
             let _lbl = ctx.create_child(
                 0,
@@ -443,13 +438,13 @@ pub(crate) fn show_import_plugin_dialog(parent: HWND) -> Option<String> {
                 (margin, margin, content_w, label_h),
                 0,
             );
-            let row_y = margin + label_h + ctx.s(4);
+            let row_y = margin + label_h + 4;
             let combo = ctx.create_child(
                 0,
                 "COMBOBOX",
                 "",
                 WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWN | CBS_AUTOHSCROLL,
-                (margin, row_y, combo_w, ctx.s(180)),
+                (margin, row_y, combo_w, 180),
                 IDC_MODAL_INPUT,
             );
             set_combo_items(combo, &["gemini", "claude"], 0);
@@ -462,13 +457,13 @@ pub(crate) fn show_import_plugin_dialog(parent: HWND) -> Option<String> {
                 IDC_MODAL_BROWSE,
             );
 
-            let btn_y = row_y + ctrl_h + ctx.s(18);
+            let btn_y = row_y + ctrl_h + 18;
             let _ok = ctx.create_child(
                 0,
                 "BUTTON",
                 "インポート(&M)",
                 WS_TABSTOP | BS_DEFPUSHBUTTON,
-                (cw - margin - cancel_w - gap - btn_w, btn_y, btn_w, btn_h),
+                (cw_96 - margin - cancel_w - gap - btn_w, btn_y, btn_w, btn_h),
                 IDOK,
             );
             let _cancel = ctx.create_child(
@@ -476,7 +471,7 @@ pub(crate) fn show_import_plugin_dialog(parent: HWND) -> Option<String> {
                 "BUTTON",
                 "キャンセル(&C)",
                 WS_TABSTOP | BS_PUSHBUTTON,
-                (cw - margin - cancel_w, btn_y, cancel_w, btn_h),
+                (cw_96 - margin - cancel_w, btn_y, cancel_w, btn_h),
                 IDCANCEL,
             );
             (combo, combo, 0, 0, 0)
@@ -495,16 +490,16 @@ pub(crate) fn show_validate_result_dialog(parent: HWND, plugin_label: &str, repo
         (600, 380),
         true,
         body.clone(),
-        |ctx, cw, ch| {
-            let margin = ctx.s(14);
-            let content_w = cw - margin * 2;
-            let btn_h = ctx.s(32);
-            let copy_w = ctx.s(112);
-            let ok_w = ctx.s(96);
-            let gap = ctx.s(8);
-            let btn_y = ch - margin - btn_h;
-            let edit_h = (btn_y - margin - ctx.s(12)).max(ctx.s(120));
-            let status_w = (content_w - ok_w - copy_w - gap * 2).max(ctx.s(80));
+        |ctx, cw_96, ch_96| {
+            let margin = 14;
+            let content_w = cw_96 - margin * 2;
+            let btn_h = 32;
+            let copy_w = 112;
+            let ok_w = 96;
+            let gap = 8;
+            let btn_y = ch_96 - margin - btn_h;
+            let edit_h = (btn_y - margin - 12).max(120);
+            let status_w = (content_w - ok_w - copy_w - gap * 2).max(80);
 
             let edit = ctx.create_child(
                 0,
@@ -533,7 +528,7 @@ pub(crate) fn show_validate_result_dialog(parent: HWND, plugin_label: &str, repo
                 "STATIC",
                 "",
                 SS_LEFT | SS_CENTERIMAGE,
-                (margin, btn_y + ctx.s(4), status_w, ctx.s(24)),
+                (margin, btn_y + 4, status_w, 24),
                 IDC_MODAL_COPY_STATUS,
             );
             let copy_btn = ctx.create_child(
@@ -541,7 +536,7 @@ pub(crate) fn show_validate_result_dialog(parent: HWND, plugin_label: &str, repo
                 "BUTTON",
                 "コピー(&Y)",
                 WS_TABSTOP | BS_PUSHBUTTON,
-                (cw - margin - ok_w - gap - copy_w, btn_y, copy_w, btn_h),
+                (cw_96 - margin - ok_w - gap - copy_w, btn_y, copy_w, btn_h),
                 IDC_MODAL_COPY,
             );
             let ok_btn = ctx.create_child(
@@ -549,7 +544,7 @@ pub(crate) fn show_validate_result_dialog(parent: HWND, plugin_label: &str, repo
                 "BUTTON",
                 "OK",
                 WS_TABSTOP | BS_DEFPUSHBUTTON,
-                (cw - margin - ok_w, btn_y, ok_w, btn_h),
+                (cw_96 - margin - ok_w, btn_y, ok_w, btn_h),
                 IDOK,
             );
             (edit, edit, copy_status, copy_btn, ok_btn)
